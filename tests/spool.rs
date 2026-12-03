@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{file, filled};
+use common::filled;
 use factlog::{Digest, Error, Fact, Journal, SpoolRef};
 
 fn spool_files(dir: &std::path::Path) -> Vec<String> {
@@ -133,7 +133,7 @@ fn everything_factlog_creates_is_owner_only() {
         assert_eq!(mode(d.clone()), 0o700, "{}", d.display());
     }
     for f in [
-        file(&root),
+        common::file(&root),
         root.join("LOCK"),
         root.join("snapshots").join("00000000000000000001.snap"),
         root.join("spool").join(r.to_string()),
