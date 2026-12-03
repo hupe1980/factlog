@@ -1,0 +1,79 @@
+{% extends "base.html" %}
+{% block body_class %}docs{% endblock body_class %}
+{% block og_type %}article{% endblock og_type %}
+{% block head %}
+{%- set docs = get_section(path="docs/_index.md") %}
+{%- if page %}{% set item = page %}{% else %}{% set item = section %}{% endif %}
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "TechArticle",
+      "headline": "{{ item.title }}",
+      "description": "{{ item.description | default(value=config.description) }}",
+      "url": "{{ current_url | safe }}",
+      "isPartOf": {"@type": "WebSite", "name": "factlog", "url": "{{ config.base_url }}/"},
+      "about": {"@type": "SoftwareSourceCode", "name": "factlog", "codeRepository": "{{ config.extra.repo }}", "programmingLanguage": "Rust"}
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {"@type": "ListItem", "position": 1, "name": "factlog", "item": "{{ config.base_url }}/"},
+        {"@type": "ListItem", "position": 2, "name": "Docs", "item": "{{ docs.permalink | safe }}"}{% if page %},
+        {"@type": "ListItem", "position": 3, "name": "{{ page.title }}", "item": "{{ page.permalink | safe }}"}{% endif %}
+      ]
+    }
+  ]
+}
+</script>
+{% endblock head %}
+{% block content %}
+{%- set docs = get_section(path="docs/_index.md") %}
+{%- if page %}{% set item = page %}{% else %}{% set item = section %}{% endif %}
+<div class="docs-layout">
+  <nav class="sidebar" aria-label="Documentation">
+    <div class="search">
+      <label for="search-input" class="visually-hidden">Search the documentation</label>
+      <input id="search-input" type="search" placeholder="Search docs" autocomplete="off">
+      <ul id="search-results" class="search-results" hidden></ul>
+    </div>
+    <ul>
+      <li><a href="{{ docs.permalink }}"{% if not page %} aria-current="page"{% endif %}>Overview</a></li>
+      {%- for p in docs.pages %}
+      <li><a href="{{ p.permalink }}"{% if page and page.permalink == p.permalink %} aria-current="page"{% endif %}>{{ p.extra.nav | default(value=p.title) }}</a></li>
+      {%- endfor %}
+    </ul>
+  </nav>
+  <article class="prose">
+    <h1>{{ item.title }}</h1>
+    {%- if item.description %}<p class="lead">{{ item.description }}</p>{% endif %}
+    {{ item.content | safe }}
+    {%- if not page %}
+    <ul class="doc-list">
+      {%- for p in docs.pages %}
+      <li><a href="{{ p.permalink }}"><strong>{{ p.extra.nav | default(value=p.title) }}</strong><span>{{ p.description }}</span></a></li>
+      {%- endfor %}
+    </ul>
+    {%- endif %}
+    <footer class="page-nav">
+      {%- if page and page.lower %}<a class="prev" href="{{ page.lower.permalink }}"><span>Previous</span>{{ page.lower.extra.nav | default(value=page.lower.title) }}</a>{% endif %}
+      {%- if page and page.higher %}<a class="next" href="{{ page.higher.permalink }}"><span>Next</span>{{ page.higher.extra.nav | default(value=page.higher.title) }}</a>{% endif %}
+      <a class="edit" href="{{ config.extra.repo }}/edit/main/site/content/{{ item.relative_path }}">Edit this page on GitHub</a>
+    </footer>
+  </article>
+  {%- if item.toc | length > 1 %}
+  <nav class="toc" aria-label="On this page">
+    <p>On this page</p>
+    <ul>
+      {%- for h in item.toc %}
+      <li><a href="#{{ h.id }}">{{ h.title }}</a></li>
+      {%- endfor %}
+    </ul>
+  </nav>
+  {%- endif %}
+</div>
+{% endblock content %}
+{% block scripts %}
+<script src="{{ get_url(path='search.js') }}" data-index="{{ get_url(path='search_index.en.js') }}" data-lunr="{{ get_url(path='elasticlunr.min.js') }}" defer></script>
+{% endblock scripts %}

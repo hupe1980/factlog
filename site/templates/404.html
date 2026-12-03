@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}Page not found · factlog{% endblock title %}
+{% block description %}This page does not exist. Start from the factlog documentation.{% endblock description %}
+{% block head %}<meta name="robots" content="noindex">{% endblock head %}
+{% block content %}
+<section class="narrow notfound">
+  <h1>Page not found</h1>
+  <p>Nothing was cut from this journal: this page never existed.</p>
+  <p><a class="button" href="{{ get_url(path='@/docs/_index.md') }}">Go to the documentation</a></p>
+</section>
+{% endblock content %}

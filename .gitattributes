@@ -1,0 +1,2 @@
+# Test vectors are bytes: their digests break if line endings are converted.
+vectors/** -text

@@ -1,0 +1,32 @@
+# factlog record format v1: test vectors.
+#
+# file                          result  seq  reason or dropped bytes
+#
+# "ok" files verify, with the head at <seq> and <dropped> bytes of an unfinished append
+# ignored. "broken" files fail at record <seq> for <reason>. "trusted" files verify when
+# only signed.pub (the published test key) is trusted, ending at <seq> with <unsigned>
+# records after the last signature. intact.heads lists the head after every record of
+# intact.jsonl.
+intact.jsonl                    ok      6
+torn.jsonl                      ok      6    20
+prev.jsonl                      broken  4    prev
+sequence.jsonl                  broken  3    sequence
+term.jsonl                      broken  5    term
+version.jsonl                   broken  1    version
+unknown-field.jsonl             broken  1    malformed
+whitespace.jsonl                broken  1    malformed
+crlf.jsonl                      broken  1    malformed
+uppercase-prev.jsonl            broken  2    malformed
+time.jsonl                      broken  1    time
+kind.jsonl                      broken  1    kind
+base64-trailing-bits.jsonl      broken  1    body
+json-adds-field.jsonl           broken  5    json
+settled-twice.jsonl             broken  7    notowed
+outcome-not-owed.jsonl          broken  6    notowed
+duplicate-destination.jsonl     broken  3    malformed
+reserved-kind.jsonl             broken  1    reserved
+signed.jsonl                    ok      4
+signed.jsonl                    trusted 4    0
+signed-forged-tail.jsonl        ok      5
+signed-forged-tail.jsonl        trusted 4    1
+signed-bad-signature.jsonl      broken  2    signature

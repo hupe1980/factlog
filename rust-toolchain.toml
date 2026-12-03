@@ -1,0 +1,4 @@
+[toolchain]
+# The development toolchain. The MSRV is package.rust-version, tested in CI.
+channel    = "1.100"
+components = ["rustfmt", "clippy"]

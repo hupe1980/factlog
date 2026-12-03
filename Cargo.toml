@@ -1,0 +1,91 @@
+[package]
+name         = "factlog"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.89"
+license      = "MIT OR Apache-2.0"
+repository   = "https://github.com/hupe1980/factlog"
+description  = "A tamper-evident, hash-chained journal of decided facts: verifiable with sha256sum, signed, crash-safe, with an outbox and failover on an object store or Raft."
+keywords     = ["journal", "event-sourcing", "hash-chain", "raft", "audit"]
+categories   = ["database", "data-structures", "command-line-utilities"]
+readme       = "README.md"
+homepage     = "https://hupe1980.github.io/factlog"
+documentation = "https://docs.rs/factlog"
+include      = ["/src/**", "/vectors/**", "/examples/**", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+
+[features]
+# An object journal on any object_store::ObjectStore (S3 and compatibles, GCS, Azure, files).
+# Enable the store client's own feature (object_store/aws, …) in your Cargo.toml.
+object-store = ["dep:object_store", "dep:futures-util"]
+# A journal replicated by a Raft group (openraft); bring your own transport.
+raft = ["dep:openraft", "dep:futures-util", "serde/derive", "dep:tokio"]
+
+[dependencies]
+base64       = "0.23"
+ed25519-dalek = "3"
+futures-util = { version = "0.3", optional = true, default-features = false, features = ["alloc"] }
+getrandom    = "0.4"
+object_store = { version = "0.14", optional = true, default-features = false }
+openraft     = { version = "0.10", optional = true, default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
+serde        = "1"
+serde_json   = { version = "1", features = ["raw_value"] }
+sha2         = "0.11"
+tokio        = { version = "1", optional = true, default-features = false, features = ["sync", "time"] }
+
+[dev-dependencies]
+async-trait  = "0.1"
+object_store = { version = "0.14", features = ["aws", "fs"] }
+proptest     = "1"
+serde        = { version = "1", features = ["derive"] }
+tempfile     = "3"
+tokio        = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[package.metadata.docs.rs]
+all-features = true
+
+[[test]]
+name = "object"
+required-features = ["object-store"]
+
+[[test]]
+name = "simulation"
+required-features = ["object-store"]
+
+[[test]]
+name = "drill"
+required-features = ["object-store"]
+
+[[test]]
+name = "raft"
+required-features = ["raft"]
+
+[[test]]
+name = "raft_drill"
+required-features = ["raft"]
+
+[[example]]
+name = "raft"
+required-features = ["raft"]
+
+[[example]]
+name = "object_store"
+required-features = ["object-store"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+
+# Signature checks dominate debug-build tests; optimise the crypto crates even there.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+
+[profile.dev.package.ed25519-dalek]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3

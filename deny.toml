@@ -1,0 +1,37 @@
+# Dependency policy: licences, advisories, sources. Run with `cargo deny check`.
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause",
+    "ISC", "Unicode-3.0", "Zlib", "MIT-0", "CC0-1.0", "0BSD", "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+# The allow list is shared policy; licences no dependency uses yet are not an error.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards         = "deny"
+allow-wildcard-paths = true
+
+[[bans.features]]
+crate  = "rustls"
+deny   = ["ring"]
+reason = "the TLS provider is aws-lc-rs"
+
+[advisories]
+version = 2
+yanked  = "deny"
+# "Unmaintained" notices, not vulnerabilities, for crates only the optional object-store
+# backend pulls in through object_store's core. Tracked upstream; remove when it migrates.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono via object_store: apache/arrow-rs-object-store#909" },
+    { id = "RUSTSEC-2026-0542", reason = "humantime via object_store: apache/arrow-rs-object-store#292" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git      = "deny"
+allow-registry   = ["https://github.com/rust-lang/crates.io-index"]
