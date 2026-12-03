@@ -1,7 +1,9 @@
 //! Owner-only files, atomic writes and directory syncs.
 
+#[cfg(unix)]
+use std::fs::File;
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{self, Write},
     path::{Path, PathBuf},
 };
@@ -17,6 +19,7 @@ pub(crate) fn create_dir_all(dir: &Path) -> io::Result<()> {
 
 /// Open options that create files owner-only on Unix.
 pub(crate) fn private() -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut options = OpenOptions::new();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
@@ -24,6 +27,7 @@ pub(crate) fn private() -> OpenOptions {
 }
 
 /// Makes a directory's entries durable. A no-op where directories cannot be synced.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;

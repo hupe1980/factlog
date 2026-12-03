@@ -794,11 +794,18 @@ fn lock(dir: &Path) -> Result<File, Error> {
         .truncate(false)
         .open(&path)
         .map_err(Error::io(&path))?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(TryLockError::WouldBlock) => Err(Error::Locked(dir.to_path_buf())),
-        Err(TryLockError::Error(e)) => Err(Error::io(path)(e)),
+    // A process being spawned holds a copy of every descriptor, this lock included, until
+    // it execs: a lock released a moment ago can still be held. Retry for up to 100 ms.
+    for _ in 0..20 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(TryLockError::Error(e)) => return Err(Error::io(path)(e)),
+        }
     }
+    Err(Error::Locked(dir.to_path_buf()))
 }
 
 fn with_path(error: Error, path: &Path) -> Error {
