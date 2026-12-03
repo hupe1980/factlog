@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     fmt::Debug,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Cursor, Write},
+    io::{self, BufRead, BufReader, Cursor, Seek, SeekFrom, Write},
     ops::RangeBounds,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -80,8 +80,9 @@ impl LogStore {
         let path = dir.join(LOG);
         let file = fsutil::private()
             .read(true)
-            .append(true)
+            .write(true) // not append: on Windows it forbids truncating the log
             .create(true)
+            .truncate(false)
             .open(&path)?;
         let mut entries = BTreeMap::new();
         let mut end = 0u64;
@@ -194,12 +195,13 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             buf.push(b'\n');
             added.push((entry.index(), (offset, entry)));
         }
+        let end = inner.end;
         let result = inner
             .file
-            .write_all(&buf)
+            .seek(SeekFrom::Start(end))
+            .and_then(|_| inner.file.write_all(&buf))
             .and_then(|()| inner.file.sync_data());
         if let Err(e) = result {
-            let end = inner.end;
             let _ = inner.file.set_len(end);
             callback.io_completed(Err(io::Error::new(e.kind(), e.to_string())));
             return Err(e);
@@ -241,7 +243,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         fsutil::write_atomic(&inner.dir, LOG, &[&buf])?;
         inner.file = fsutil::private()
             .read(true)
-            .append(true)
+            .write(true)
             .open(inner.dir.join(LOG))?;
         inner.end = buf.len() as u64;
         inner.entries = kept;

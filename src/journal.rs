@@ -246,10 +246,12 @@ impl Journal {
         let file = if options.read_only {
             File::open(&path)
         } else {
+            // Not append mode: on Windows it forbids the truncation that undoes a failed write.
             fsutil::private()
                 .read(true)
-                .append(true)
+                .write(true)
                 .create(true)
+                .truncate(false)
                 .open(&path)
         }
         .map_err(Error::io(&path))?;
@@ -592,6 +594,7 @@ impl Journal {
     }
 
     fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.file.seek(SeekFrom::Start(self.end))?;
         #[cfg(test)]
         if std::mem::take(&mut self.fail_next_write) {
             self.file.write_all(&buf[..buf.len() / 2])?;
