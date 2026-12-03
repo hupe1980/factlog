@@ -48,9 +48,11 @@ fn a_standard_sha256_tool_checks_a_link() {
     };
     let path = dir.path().join("line1");
     std::fs::write(&path, &lines[0]).unwrap();
+    // A bare name: GNU sha256sum escapes the output of paths with `\` (Windows).
     let out = std::process::Command::new(cmd)
         .args(args)
-        .arg(&path)
+        .arg("line1")
+        .current_dir(dir.path())
         .output()
         .unwrap();
     let printed = String::from_utf8(out.stdout).unwrap();
