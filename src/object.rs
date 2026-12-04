@@ -45,7 +45,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
 use crate::{
     Digest, Error, Fact, Head, MAX_CHUNK_BYTES, MAX_SEGMENT_BYTES, Outcome, Owed, PublicKey,
     Reason, Record, SigningKey, Snapshot, SpoolRef,
-    keys::Trust,
+    keys::{Signers, Trust},
     ledger::{self, Effect, Ledger},
     record,
     snapshot::{self, KEEP_SNAPSHOTS},
@@ -172,9 +172,10 @@ impl ObjectOptions {
         self
     }
 
+    /// The configured keys and, for a writer, its own; a reader ignores `sign_with`.
     fn trust_set(&self) -> Trust {
         let mut keys = self.trust.clone();
-        if let Some(key) = &self.key {
+        if let Some(key) = self.key.as_ref().filter(|_| !self.read_only) {
             keys.push(key.public_key());
         }
         Trust(keys)
@@ -224,7 +225,9 @@ pub struct ObjectJournal {
     key: Option<SigningKey>,
     trust: Trust,
     seal: Option<Seal>,
-    unsigned: u64,
+    signers: Signers,
+    /// Records after the last signature that the open left out.
+    left_out: u64,
     merge_every: u64,
 }
 
@@ -324,9 +327,10 @@ impl ObjectJournal {
             spool,
             ledger: Ledger::default(),
             trust: options.trust_set(),
-            key: options.key.clone(),
+            key: options.key.clone().filter(|_| !options.read_only),
             seal: None,
-            unsigned: 0,
+            signers: Signers::default(),
+            left_out: 0,
             merge_every: options.merge_every,
         };
         journal.catch_up().await?;
@@ -343,7 +347,7 @@ impl ObjectJournal {
         if options.read_only {
             if !options.trust.is_empty() && unsigned > 0 {
                 journal.cut();
-                journal.unsigned = unsigned;
+                journal.left_out = unsigned;
             }
         } else if signed && options.key.is_none() {
             return Err(Error::SigningRequired);
@@ -377,11 +381,18 @@ impl ObjectJournal {
         self.seal.map_or(Head::EMPTY, |seal| seal.head)
     }
 
-    /// Records after the last trusted signature that a reader with trusted keys did not
-    /// read.
+    /// Records after the last signature: those this journal holds (`head - signed_head`)
+    /// and those a reader with trusted keys left out at open.
     #[must_use]
     pub fn unsigned(&self) -> u64 {
-        self.unsigned
+        self.left_out + (self.head().seq - self.signed_head().seq)
+    }
+
+    /// The distinct keys that signed this journal, in order of first signature. Without
+    /// trusted keys, compare them with the keys you expect.
+    #[must_use]
+    pub fn signers(&self) -> &[PublicKey] {
+        self.signers.keys()
     }
 
     /// The prefix.
@@ -487,10 +498,12 @@ impl ObjectJournal {
             ledger: Some(std::mem::take(&mut self.ledger)),
             trust: self.trust.clone(),
             seal: self.seal,
+            signers: std::mem::take(&mut self.signers),
         };
         let result = self.verify_new(found, known, &mut replay).await;
         self.ledger = replay.ledger.take().unwrap_or_default();
         self.seal = replay.seal;
+        self.signers = replay.signers;
         result
     }
 
@@ -787,7 +800,8 @@ impl ObjectJournal {
                 term: self.term,
             });
             self.ledger.commit(pending.effects);
-            if self.key.is_some() {
+            if let Some(key) = &self.key {
+                self.signers.add(key.public_key());
                 self.seal = Some(Seal {
                     head: pending.head,
                     term: self.term,

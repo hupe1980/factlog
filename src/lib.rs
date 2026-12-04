@@ -30,7 +30,8 @@
 //!
 //! - **A chain anyone can check.** `prev` is the SHA-256 of the previous line's exact
 //!   bytes, so `sed -n 1p journal.jsonl | sha256sum` checks a link. [`verify`] and
-//!   [`Verifier`] read any stream; the `factlog` CLI wraps them.
+//!   [`Verifier`] read any stream, [`OpenOptions::open_bytes`] opens a copy; the `factlog`
+//!   CLI wraps them.
 //! - **A head for what a chain cannot prove.** Publish [`Journal::head`] outside the
 //!   writer; [`Journal::check`] then tells a cut or rewritten tail apart.
 //! - **Crash safety.** An append is durable when it returns; an append that never
@@ -40,7 +41,8 @@
 //! - **Owed deliveries.** [`Fact::owe`] stores what a decision owes in its own record;
 //!   [`Journal::owed`] and [`Journal::settle`] make the journal a transactional outbox.
 //! - **Signing.** [`OpenOptions::sign_with`] signs every append with Ed25519; readers that
-//!   [`trust`](OpenOptions::trust) the public key never read records written without it.
+//!   [`trust`](OpenOptions::trust) the public key never read records written without it;
+//!   [`Journal::signers`] names the keys that signed.
 //! - **Erasure that holds.** Bytes that name a person go to the [`Spool`]; the record keeps
 //!   a salted [`SpoolRef`] that reveals nothing once the entry is erased.
 //!

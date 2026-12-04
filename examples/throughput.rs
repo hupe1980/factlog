@@ -1,4 +1,5 @@
-//! Measures durable appends, one by one and in batches, and the verify on open.
+//! Measures durable appends, one by one and in batches, and verifying on open, as a
+//! stream and as a copy.
 //!
 //! `cargo run --release --example throughput`
 
@@ -72,6 +73,21 @@ fn main() -> Result<(), factlog::Error> {
         size as f64 / secs / 1e6
     );
     drop(journal);
+
+    let bytes = std::fs::read(dir.join("journal.jsonl"))?;
+    let start = Instant::now();
+    factlog::verify(&bytes[..])?;
+    println!(
+        "verify a stream:     {:>10.0} records/s",
+        records as f64 / start.elapsed().as_secs_f64()
+    );
+    let start = Instant::now();
+    let copy = Journal::options().open_bytes(bytes)?;
+    println!(
+        "open a copy:         {:>10.0} records/s",
+        records as f64 / start.elapsed().as_secs_f64()
+    );
+    drop(copy);
     std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

@@ -97,19 +97,29 @@ pub(crate) fn reference(salt: &[u8], bytes: &[u8]) -> SpoolRef {
 /// ```
 #[derive(Debug)]
 pub struct Spool {
-    dir: PathBuf,
+    /// `None` for a journal opened from bytes without a spool: no entries, no writes.
+    dir: Option<PathBuf>,
     read_only: bool,
 }
 
 impl Spool {
-    pub(crate) fn new(dir: PathBuf, read_only: bool) -> Spool {
+    pub(crate) fn new(dir: Option<PathBuf>, read_only: bool) -> Spool {
         Spool { dir, read_only }
     }
 
-    /// The directory that holds the entries.
+    /// The directory that holds the entries; `None` for a journal opened from bytes without
+    /// one.
     #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
+    /// The directory, if this spool may write.
+    fn writable(&self) -> Result<&Path, Error> {
+        match &self.dir {
+            Some(dir) if !self.read_only => Ok(dir),
+            _ => Err(Error::ReadOnly),
+        }
     }
 
     /// Stores `bytes` durably and returns their reference.
@@ -118,14 +128,11 @@ impl Spool {
     ///
     /// [`Error::ReadOnly`] or [`Error::Io`].
     pub fn put(&self, bytes: &[u8]) -> Result<SpoolRef, Error> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
+        let dir = self.writable()?;
         let salt = salt()?;
         let r = reference(&salt, bytes);
-        fsutil::create_dir_all(&self.dir).map_err(Error::io(&self.dir))?;
-        fsutil::write_atomic(&self.dir, &r.file_name(), &[&salt, bytes])
-            .map_err(Error::io(&self.dir))?;
+        fsutil::create_dir_all(dir).map_err(Error::io(dir))?;
+        fsutil::write_atomic(dir, &r.file_name(), &[&salt, bytes]).map_err(Error::io(dir))?;
         Ok(r)
     }
 
@@ -136,7 +143,10 @@ impl Spool {
     /// [`Error::SpoolCorrupt`] when the stored bytes do not match the reference, or
     /// [`Error::Io`].
     pub fn get(&self, r: &SpoolRef) -> Result<Option<Vec<u8>>, Error> {
-        let path = self.dir.join(r.file_name());
+        let Some(dir) = &self.dir else {
+            return Ok(None);
+        };
+        let path = dir.join(r.file_name());
         let data = match fs::read(&path) {
             Ok(data) => data,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -154,16 +164,14 @@ impl Spool {
     ///
     /// [`Error::ReadOnly`] or [`Error::Io`].
     pub fn erase(&self, r: &SpoolRef) -> Result<bool, Error> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
-        let path = self.dir.join(r.file_name());
+        let dir = self.writable()?;
+        let path = dir.join(r.file_name());
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(Error::io(path)(e)),
         }
-        fsutil::sync_dir(&self.dir).map_err(Error::io(&self.dir))?;
+        fsutil::sync_dir(dir).map_err(Error::io(dir))?;
         Ok(true)
     }
 }

@@ -37,11 +37,17 @@ assert_eq!(reader.unsigned(), 0);
   Because a head commits to every record before it, one signature covers the whole
   journal up to it. Signing costs nothing measurable next to the `fsync`.
 - **Every reader verifies every signature** against the key it names; a signature that
-  does not verify breaks the journal.
+  does not verify breaks the journal. `signers()` lists the keys, in order of first
+  signature.
+- **Without trusted keys a signature proves integrity, not origin:** whoever rewrites a
+  copy can sign it with a key of their own. Compare `signers()` with the keys you expect,
+  or trust them.
 - **A reader that trusts keys** ends the journal at the last signature by a trusted key.
   Records after it were written by no trusted writer: they are not read, not in the head,
-  and owed deliveries are as of that point. `reader.unsigned()` counts them. A signature
-  by any other key breaks the journal.
+  and owed deliveries are as of that point. A signature by any other key breaks the
+  journal.
+- **`unsigned()` counts the records after the last signature** on every reader: those it
+  left out, and those it read without trusted keys.
 - Snapshots are signed too; trusting readers skip any that are not.
 
 ## Crashes, downgrades, adoption

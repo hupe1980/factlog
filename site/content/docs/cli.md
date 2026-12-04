@@ -29,7 +29,8 @@ factlog pubkey < <KEY FILE>
 | `pubkey` | Prints the public key of the signing key on standard input. |
 
 `--key` trusts signatures by that public key (repeat it for several); the journal then
-ends at the last trusted signature, and records after it are not read.
+ends at the last trusted signature, and records after it are not read. Without `--key`
+every signature is still checked, and `verify` names the signers so you can judge them.
 
 | Exit code | Means |
 |---|---|
@@ -42,6 +43,7 @@ $ factlog verify data/journal --head 1:68e2f0ba… --key 2152f8d1…
 ok: 6 records, head 6:4596cc45…
 ok: holds the published head 1:68e2f0ba…
 ok: signed by a trusted key up to 6:4596cc45…
+signer: 2152f8d1…
 ```
 
 Output never contains raw control characters from a journal or a path.

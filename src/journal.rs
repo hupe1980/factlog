@@ -1,9 +1,10 @@
-//! The journal: a directory with one chained file, a lock, snapshots and a spool.
+//! The journal: a directory with one chained file, a lock, snapshots and a spool; or the
+//! bytes of a copy, read-only.
 
 use std::{
     fmt,
     fs::{self, File, TryLockError},
-    io::{self, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -12,7 +13,7 @@ use std::{
 use crate::{
     Digest, Error, Fact, Head, Outcome, Owed, PublicKey, Reason, Record, SigningKey, Snapshot,
     Spool, fsutil,
-    keys::Trust,
+    keys::{Signers, Trust},
     ledger::{self, Ledger},
     record,
     snapshot::{self, KEEP_SNAPSHOTS},
@@ -62,6 +63,7 @@ pub struct OpenOptions {
     clock: Clock,
     key: Option<SigningKey>,
     trust: Vec<PublicKey>,
+    spool: Option<PathBuf>,
 }
 
 impl OpenOptions {
@@ -76,7 +78,8 @@ impl OpenOptions {
         self
     }
 
-    /// Open without the writer lock. Appends, snapshots and spool writes fail.
+    /// Open without the writer lock. Appends, snapshots and spool writes fail. No signing
+    /// key is needed.
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
@@ -91,7 +94,7 @@ impl OpenOptions {
     /// Sign every append with `key`. A writer with a key signs an unsigned journal's head
     /// at open, drops records a crash left without their signature, and trusts its own
     /// key (add the keys of other instances with [`trust`](Self::trust)). Once a journal
-    /// is signed, writers without a key cannot open it.
+    /// is signed, writers without a key cannot open it. A read-only open ignores it.
     pub fn sign_with(mut self, key: SigningKey) -> Self {
         self.key = Some(key);
         self
@@ -100,8 +103,19 @@ impl OpenOptions {
     /// Trust signatures by `key`; call once per key. A reader with trusted keys ends the
     /// journal at the last trusted signature: records after it are not read (see
     /// [`Journal::unsigned`]), and a signature by any other key breaks the journal.
+    ///
+    /// Without trusted keys every signature is still checked against the key it names, and
+    /// one that does not verify breaks the journal; but anyone can sign with a key of their
+    /// own. Compare [`Journal::signers`] with the keys you expect, or trust them here.
     pub fn trust(mut self, key: PublicKey) -> Self {
         self.trust.push(key);
+        self
+    }
+
+    /// The spool directory. Default: `spool` in the journal's directory; none for a journal
+    /// opened from bytes, whose spool then finds no entry.
+    pub fn spool(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.spool = Some(dir.into());
         self
     }
 
@@ -113,6 +127,31 @@ impl OpenOptions {
     pub fn open(self, dir: impl AsRef<Path>) -> Result<Journal, Error> {
         Journal::open_with(dir.as_ref(), &self)
     }
+
+    /// Opens a journal from its bytes, read-only: a copy, a download, a backup. It verifies
+    /// as [`open`](Self::open) does, trusted keys included, and keeps the bytes to read the
+    /// records from. `create`, `read_only` and `sign_with` do not apply; the journal has no
+    /// snapshots, and a spool only with [`spool`](Self::spool).
+    ///
+    /// ```
+    /// # fn main() -> Result<(), factlog::Error> {
+    /// # let dir = tempfile::tempdir()?;
+    /// # let mut journal = factlog::Journal::create(dir.path())?;
+    /// # let published = journal.append(factlog::Fact::new("k", b"x".to_vec()))?;
+    /// let bytes = std::fs::read(dir.path().join("journal.jsonl"))?;
+    /// let copy = factlog::Journal::options().open_bytes(bytes)?;
+    /// copy.check(&published)?;
+    /// assert_eq!(copy.records()?.count(), 1);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Broken`] naming the first broken record.
+    pub fn open_bytes(self, bytes: impl Into<Vec<u8>>) -> Result<Journal, Error> {
+        let spool = self.spool.clone();
+        Journal::load(Backing::Bytes(bytes.into()), &self, spool)
+    }
 }
 
 impl fmt::Debug for OpenOptions {
@@ -122,6 +161,7 @@ impl fmt::Debug for OpenOptions {
             .field("read_only", &self.read_only)
             .field("signing", &self.key.as_ref().map(SigningKey::public_key))
             .field("trust", &self.trust)
+            .field("spool", &self.spool)
             .finish_non_exhaustive()
     }
 }
@@ -150,9 +190,7 @@ impl fmt::Debug for OpenOptions {
 /// # Ok(()) }
 /// ```
 pub struct Journal {
-    dir: PathBuf,
-    file: File,
-    _lock: Option<File>,
+    backing: Backing,
     clock: Clock,
     read_only: bool,
     poisoned: bool,
@@ -166,15 +204,29 @@ pub struct Journal {
     key: Option<SigningKey>,
     trust: Trust,
     signed_head: Head,
-    unsigned: u64,
+    signers: Signers,
+    /// Records after the last signature that the open left out.
+    left_out: u64,
     #[cfg(test)]
     fail_next_write: bool,
+}
+
+/// Where the records are.
+enum Backing {
+    /// The chained file in a directory, and the writer's lock.
+    Dir {
+        dir: PathBuf,
+        file: File,
+        _lock: Option<File>,
+    },
+    /// The bytes of a copy: read-only.
+    Bytes(Vec<u8>),
 }
 
 impl fmt::Debug for Journal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Journal")
-            .field("dir", &self.dir)
+            .field("dir", &self.dir())
             .field("head", &self.head)
             .field("term", &self.term)
             .field("read_only", &self.read_only)
@@ -191,6 +243,7 @@ impl Journal {
             clock: Arc::new(SystemTime::now),
             key: None,
             trust: Vec::new(),
+            spool: None,
         }
     }
 
@@ -259,74 +312,92 @@ impl Journal {
             fsutil::sync_dir(dir).map_err(Error::io(dir))?;
         }
 
-        let trust = options.trust_set();
-        let mut index = Vec::new();
-        let (mut verified, mut end, mut replay) =
-            verify::scan(&file, trust.clone(), |offset, _, digest| {
-                index.push(Entry {
-                    offset,
-                    tag: digest.tag(),
-                });
-            })
-            .map_err(|e| with_path(e, &path))?;
-
-        let signed = replay.seal.is_some();
-        if !options.read_only && signed && options.key.is_none() {
-            return Err(Error::SigningRequired);
+        let spool = options.spool.clone().unwrap_or_else(|| dir.join(SPOOL));
+        let backing = Backing::Dir {
+            dir: dir.to_path_buf(),
+            file,
+            _lock: lock,
+        };
+        let mut journal = Journal::load(backing, options, Some(spool))?;
+        if options.read_only {
+            return Ok(journal);
         }
-        let adopt = !options.read_only && !signed && options.key.is_some() && verified.head.seq > 0;
-        // A trusting reader, or a signing writer of a signed journal, ends at the last
-        // signature: later records were never acknowledged by a trusted writer.
-        let cut = signed_cut(options, signed, verified.unsigned);
-        let unsigned = verified.unsigned;
-        if cut {
-            cut_at_seal(&mut replay, &mut verified, &mut end, &mut index);
-        }
-        let ledger = replay.ledger.take().unwrap_or_default();
-
-        let mut term = verified.term;
-        if !options.read_only {
-            if verified.dropped_bytes > 0 {
+        let adopt =
+            journal.signed_head == Head::EMPTY && journal.key.is_some() && !journal.is_empty();
+        if journal.dropped_bytes > 0 {
+            let end = journal.end;
+            if let Backing::Dir { file, .. } = &journal.backing {
                 file.set_len(end)
                     .and_then(|()| file.sync_data())
                     .map_err(Error::io(&path))?;
             }
-            for sub in [SNAPSHOTS, SPOOL] {
-                let sub = dir.join(sub);
-                fsutil::remove_temp_files(&sub).map_err(Error::io(sub))?;
-            }
-            term = term.checked_add(1).ok_or(Error::Broken {
-                seq: verified.head.seq,
-                reason: Reason::Malformed("a term below the maximum"),
-            })?;
         }
+        let snapshots = dir.join(SNAPSHOTS);
+        for sub in [Some(snapshots.as_path()), journal.spool.dir()]
+            .into_iter()
+            .flatten()
+        {
+            fsutil::remove_temp_files(sub).map_err(Error::io(sub))?;
+        }
+        journal.term = journal.term.checked_add(1).ok_or(Error::Broken {
+            seq: journal.head.seq,
+            reason: Reason::Malformed("a term below the maximum"),
+        })?;
+        journal.adopted(adopt)
+    }
 
-        Journal {
-            dir: dir.to_path_buf(),
-            file,
-            _lock: lock,
+    /// Verifies the records of `backing` and builds the journal on them. A writer repairs
+    /// and claims it afterwards.
+    fn load(
+        backing: Backing,
+        options: &OpenOptions,
+        spool: Option<PathBuf>,
+    ) -> Result<Journal, Error> {
+        let read_only = options.read_only || matches!(backing, Backing::Bytes(_));
+        // A reader ignores `sign_with`: it trusts only the keys it was given.
+        let trust = if read_only {
+            Trust(options.trust.clone())
+        } else {
+            options.trust_set()
+        };
+        let (mut verified, mut end, mut replay, mut index) = match &backing {
+            Backing::Dir { dir, file, .. } => {
+                scan_indexed(file, &trust).map_err(|e| with_path(e, &dir.join(JOURNAL)))?
+            }
+            Backing::Bytes(bytes) => scan_indexed(&bytes[..], &trust)?,
+        };
+        let signed = replay.seal.is_some();
+        if !read_only && signed && options.key.is_none() {
+            return Err(Error::SigningRequired);
+        }
+        // A trusting reader, or a signing writer of a signed journal, ends at the last
+        // signature: later records were never acknowledged by a trusted writer.
+        let left_out = if signed_cut(options, read_only, signed, verified.unsigned) {
+            cut_at_seal(&mut replay, &mut verified, &mut end, &mut index);
+            verified.unsigned
+        } else {
+            0
+        };
+        Ok(Journal {
+            backing,
             clock: Arc::clone(&options.clock),
-            read_only: options.read_only,
+            read_only,
             poisoned: false,
             head: verified.head,
-            term,
+            term: verified.term,
             end,
             index,
             dropped_bytes: verified.dropped_bytes,
-            spool: Spool::new(dir.join(SPOOL), options.read_only),
-            ledger,
-            key: options.key.clone(),
+            spool: Spool::new(spool, read_only),
+            ledger: replay.ledger.take().unwrap_or_default(),
+            key: if read_only { None } else { options.key.clone() },
             trust,
             signed_head: replay.signed_head(),
-            unsigned: if options.read_only && !cut {
-                0
-            } else {
-                unsigned
-            },
+            signers: std::mem::take(&mut replay.signers),
+            left_out,
             #[cfg(test)]
             fail_next_write: false,
-        }
-        .adopted(adopt)
+        })
     }
 
     /// Signs the head of an unsigned journal a signing writer just opened.
@@ -344,18 +415,29 @@ impl Journal {
         self.signed_head
     }
 
-    /// Records after the last trusted signature that this journal did not read (a reader
-    /// with trusted keys) or dropped at open (a signing writer: a crash between a batch
-    /// and its signature, or records no trusted writer wrote).
+    /// Records after the last signature: those this journal holds (`head - signed_head`:
+    /// read without trusted keys, or appended by a writer without a key) and those the open
+    /// left out (not read by a reader with trusted keys, dropped by a signing writer: a
+    /// crash between a batch and its signature, or records no trusted writer wrote).
     #[must_use]
     pub fn unsigned(&self) -> u64 {
-        self.unsigned
+        self.left_out + (self.head.seq - self.signed_head.seq)
     }
 
-    /// The directory.
+    /// The distinct keys that signed this journal, in order of first signature. Without
+    /// trusted keys, compare them with the keys you expect (see [`OpenOptions::trust`]).
     #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    pub fn signers(&self) -> &[PublicKey] {
+        self.signers.keys()
+    }
+
+    /// The directory; `None` for a journal opened from bytes.
+    #[must_use]
+    pub fn dir(&self) -> Option<&Path> {
+        match &self.backing {
+            Backing::Dir { dir, .. } => Some(dir),
+            Backing::Bytes(_) => None,
+        }
     }
 
     /// The last record's sequence and digest. Publish it outside the writer.
@@ -494,8 +576,9 @@ impl Journal {
         self.write(&buf)?;
         self.index.extend(entries);
         self.ledger.commit(effects);
-        if self.key.is_some() {
+        if let Some(key) = &self.key {
             self.signed_head = head;
+            self.signers.add(key.public_key());
             self.ledger.checkpoint();
         }
         self.head = head;
@@ -572,35 +655,46 @@ impl Journal {
     }
 
     fn write(&mut self, buf: &[u8]) -> Result<(), Error> {
-        let path = self.dir.join(JOURNAL);
-        if let Err(e) = self.write_all(buf) {
+        #[cfg(test)]
+        let fail = std::mem::take(&mut self.fail_next_write);
+        #[cfg(not(test))]
+        let fail = false;
+        let end = self.end;
+        let Backing::Dir { dir, file, .. } = &mut self.backing else {
+            return Err(Error::ReadOnly);
+        };
+        if let Err(e) = write_at(file, end, buf, fail) {
             // Back to the last verified end, or refuse further writes until reopened.
-            if self
-                .file
-                .set_len(self.end)
-                .and_then(|()| self.file.sync_data())
-                .is_err()
-            {
+            if file.set_len(end).and_then(|()| file.sync_data()).is_err() {
                 self.poisoned = true;
             }
-            return Err(Error::io(path)(e));
+            return Err(Error::io(dir.join(JOURNAL))(e));
         }
-        if let Err(e) = self.file.sync_data() {
+        if let Err(e) = file.sync_data() {
             // After a failed sync the page cache cannot be trusted; only a reopen can.
             self.poisoned = true;
-            return Err(Error::io(path)(e));
+            return Err(Error::io(dir.join(JOURNAL))(e));
         }
         Ok(())
     }
 
-    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
-        self.file.seek(SeekFrom::Start(self.end))?;
-        #[cfg(test)]
-        if std::mem::take(&mut self.fail_next_write) {
-            self.file.write_all(&buf[..buf.len() / 2])?;
-            return Err(io::Error::other("injected failure"));
+    /// The records from `offset` on: the file read afresh, or the bytes.
+    fn reader_at(&self, offset: u64) -> Result<Box<dyn Read + '_>, Error> {
+        match &self.backing {
+            Backing::Dir { dir, .. } => {
+                let path = dir.join(JOURNAL);
+                let mut file = File::open(&path).map_err(Error::io(&path))?;
+                file.seek(SeekFrom::Start(offset))
+                    .map_err(Error::io(&path))?;
+                Ok(Box::new(file))
+            }
+            Backing::Bytes(bytes) => Ok(Box::new(
+                usize::try_from(offset)
+                    .ok()
+                    .and_then(|at| bytes.get(at..))
+                    .unwrap_or_default(),
+            )),
         }
-        self.file.write_all(buf)
     }
 
     /// Reads every record from the first.
@@ -625,42 +719,38 @@ impl Journal {
                 head: self.head.seq,
             });
         }
-        let path = self.dir.join(JOURNAL);
-        let mut file = File::open(&path).map_err(Error::io(&path))?;
-        let chain = if seq == 0 {
-            Chain::EMPTY
-        } else {
-            let entry = self.entry(seq)?;
-            file.seek(SeekFrom::Start(entry.offset))
-                .map_err(Error::io(&path))?;
-            let mut lines = LineReader::new(&mut file);
-            let changed = Error::Broken {
-                seq,
-                reason: Reason::Changed,
-            };
-            let Line::Complete(line) = lines.next_line().map_err(Error::io(&path))? else {
-                return Err(changed);
-            };
-            let digest = Digest::of(line);
-            let parsed = record::parse(&line[..line.len() - 1]).map_err(|_| Error::Broken {
-                seq,
-                reason: Reason::Changed,
-            })?;
-            if digest.tag() != entry.tag || parsed.seq != seq {
-                return Err(changed);
-            }
-            let consumed = lines.offset;
-            drop(lines);
-            file.seek(SeekFrom::Start(entry.offset + consumed))
-                .map_err(Error::io(&path))?;
-            Chain {
-                head: Head { seq, digest },
-                term: parsed.term,
-            }
+        if seq == 0 {
+            return Ok(Records {
+                journal: self,
+                lines: LineReader::new(self.reader_at(0)?),
+                chain: Chain::EMPTY,
+                done: false,
+            });
+        }
+        let entry = self.entry(seq)?;
+        let mut lines = LineReader::new(self.reader_at(entry.offset)?);
+        let changed = Error::Broken {
+            seq,
+            reason: Reason::Changed,
+        };
+        let Line::Complete(line) = lines.next_line()? else {
+            return Err(changed);
+        };
+        let digest = Digest::of(line);
+        let parsed = record::parse(&line[..line.len() - 1]).map_err(|_| Error::Broken {
+            seq,
+            reason: Reason::Changed,
+        })?;
+        if digest.tag() != entry.tag || parsed.seq != seq {
+            return Err(changed);
+        }
+        let chain = Chain {
+            head: Head { seq, digest },
+            term: parsed.term,
         };
         Ok(Records {
             journal: self,
-            lines: LineReader::new(file),
+            lines,
             chain,
             done: false,
         })
@@ -682,12 +772,8 @@ impl Journal {
             return Ok(Digest::ZERO);
         }
         let entry = self.entry(seq)?;
-        let path = self.dir.join(JOURNAL);
-        let mut file = File::open(&path).map_err(Error::io(&path))?;
-        file.seek(SeekFrom::Start(entry.offset))
-            .map_err(Error::io(&path))?;
-        let mut lines = LineReader::new(file);
-        let digest = match lines.next_line().map_err(Error::io(&path))? {
+        let mut lines = LineReader::new(self.reader_at(entry.offset)?);
+        let digest = match lines.next_line()? {
             Line::Complete(line) => Some(Digest::of(line)),
             _ => None,
         };
@@ -741,10 +827,10 @@ impl Journal {
     ///
     /// [`Error::ReadOnly`], [`Error::Io`].
     pub fn snapshot(&mut self, state: &[u8]) -> Result<Head, Error> {
-        if self.read_only {
+        let Some(dir) = self.dir().filter(|_| !self.read_only) else {
             return Err(Error::ReadOnly);
-        }
-        let dir = self.dir.join(SNAPSHOTS);
+        };
+        let dir = dir.join(SNAPSHOTS);
         fsutil::create_dir_all(&dir).map_err(Error::io(&dir))?;
         let head = self.head;
         let data = snapshot::encode(head, state, self.key.as_ref());
@@ -771,7 +857,10 @@ impl Journal {
     ///
     /// [`Error::Io`], or [`Error::Broken`] if the journal changed after the open.
     pub fn latest_snapshot(&self) -> Result<Option<Snapshot>, Error> {
-        let dir = self.dir.join(SNAPSHOTS);
+        let Some(dir) = self.dir() else {
+            return Ok(None);
+        };
+        let dir = dir.join(SNAPSHOTS);
         for (seq, path) in snapshot_files(&dir)? {
             if seq > self.head.seq {
                 continue;
@@ -786,6 +875,16 @@ impl Journal {
         }
         Ok(None)
     }
+}
+
+/// Writes `buf` at `end`; `fail` (tests) writes half and fails.
+fn write_at(file: &mut File, end: u64, buf: &[u8], fail: bool) -> io::Result<()> {
+    file.seek(SeekFrom::Start(end))?;
+    if fail {
+        file.write_all(&buf[..buf.len() / 2])?;
+        return Err(io::Error::other("injected failure"));
+    }
+    file.write_all(buf)
 }
 
 fn lock(dir: &Path) -> Result<File, Error> {
@@ -845,7 +944,7 @@ fn snapshot_files(dir: &Path) -> Result<Vec<(u64, PathBuf)>, Error> {
 /// verified, so a file changed after the open fails instead of yielding forged records.
 pub struct Records<'a> {
     journal: &'a Journal,
-    lines: LineReader<File>,
+    lines: LineReader<Box<dyn Read + 'a>>,
     chain: Chain,
     done: bool,
 }
@@ -910,6 +1009,21 @@ impl OpenOptions {
     }
 }
 
+/// Scans a whole journal and indexes every record.
+fn scan_indexed(
+    reader: impl Read,
+    trust: &Trust,
+) -> Result<(Verified, u64, Replay, Vec<Entry>), Error> {
+    let mut index = Vec::new();
+    let (verified, end, replay) = verify::scan(reader, trust.clone(), |offset, _, digest| {
+        index.push(Entry {
+            offset,
+            tag: digest.tag(),
+        });
+    })?;
+    Ok((verified, end, replay, index))
+}
+
 /// Ends a scanned journal at its last signature: index, end, head and owed deliveries.
 fn cut_at_seal(
     replay: &mut Replay,
@@ -929,9 +1043,9 @@ fn cut_at_seal(
 }
 
 /// Whether the open ends the journal at the last trusted signature.
-fn signed_cut(options: &OpenOptions, signed: bool, unsigned: u64) -> bool {
+fn signed_cut(options: &OpenOptions, read_only: bool, signed: bool, unsigned: u64) -> bool {
     unsigned > 0
-        && if options.read_only {
+        && if read_only {
             !options.trust.is_empty()
         } else {
             signed && options.key.is_some()

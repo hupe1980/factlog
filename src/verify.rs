@@ -5,7 +5,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use crate::{
     Digest, Error, Head, MAX_LINE_BYTES, Owed, PublicKey, Reason, SigningKey,
     digest::{parse_hex32, push_hex},
-    keys::{SIGNED, Trust, parse_signature},
+    keys::{SIGNED, Signers, Trust, parse_signature},
     ledger::Ledger,
     record::{self, Cursor, Parsed},
 };
@@ -117,8 +117,13 @@ pub struct Verified {
     pub owed: Vec<Owed>,
     /// The head after the last signature record ([`Head::EMPTY`] when none).
     pub signed_head: Head,
-    /// Records after the last signature record: not read when keys were trusted.
+    /// Records after the last signature record: read without trusted keys, not read with
+    /// them.
     pub unsigned: u64,
+    /// The distinct keys that signed, in order of first signature. Without trusted keys a
+    /// signature proves only that the records are as the key holder signed them; compare
+    /// these keys with the ones you expect.
+    pub signers: Vec<PublicKey>,
 }
 
 /// The state after the last signature record.
@@ -142,6 +147,7 @@ pub(crate) struct Replay {
     pub ledger: Option<Ledger>,
     pub trust: Trust,
     pub seal: Option<Seal>,
+    pub signers: Signers,
 }
 
 impl Replay {
@@ -151,6 +157,7 @@ impl Replay {
             ledger: Some(Ledger::default()),
             trust,
             seal: None,
+            signers: Signers::default(),
         }
     }
 
@@ -162,6 +169,7 @@ impl Replay {
             ledger: None,
             trust: Trust::default(),
             seal: None,
+            signers: Signers::default(),
         }
     }
 
@@ -178,6 +186,7 @@ impl Replay {
             if !self.trust.trusts(&key) {
                 return Err(broken(Reason::Untrusted));
             }
+            self.signers.add(key);
             self.seal = Some(Seal {
                 head: self.chain.head,
                 term: self.chain.term,
@@ -222,6 +231,7 @@ impl Replay {
             owed: self.owed(),
             signed_head: self.signed_head(),
             unsigned,
+            signers: self.signers.keys().to_vec(),
         }
     }
 }
@@ -441,4 +451,66 @@ pub(crate) fn segment(
         each(parsed, digest);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+    use crate::{Fact, record::encode};
+
+    /// `n` signature records, each by key `key(i)`.
+    fn signatures(n: u32, key: impl Fn(u32) -> SigningKey) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut head = Head::EMPTY;
+        for i in 0..n {
+            let start = out.len();
+            let fact = Fact::signature(signature_body(&key(i), &head));
+            encode(
+                &mut out,
+                head.seq + 1,
+                1,
+                "2026-12-01T00:00:00.000Z",
+                &head.digest,
+                &fact,
+            );
+            head = Head {
+                seq: head.seq + 1,
+                digest: Digest::of(&out[start..]),
+            };
+        }
+        out
+    }
+
+    #[test]
+    fn a_flood_of_signers_stays_linear() {
+        let n: u32 = 20_000;
+        let keys: Vec<SigningKey> = (0..n)
+            .map(|i| {
+                let mut secret = [0u8; 32];
+                secret[..4].copy_from_slice(&i.to_be_bytes());
+                SigningKey::from_bytes(&secret)
+            })
+            .collect();
+        let one = signatures(n, |_| keys[0].clone());
+        let many = signatures(n, |i| keys[i as usize].clone());
+
+        let start = Instant::now();
+        assert_eq!(verify(&one[..]).unwrap().signers.len(), 1);
+        let baseline = start.elapsed();
+        let start = Instant::now();
+        let signers = verify(&many[..]).unwrap().signers;
+        let flood = start.elapsed();
+
+        assert!(
+            signers
+                .into_iter()
+                .eq(keys.iter().map(SigningKey::public_key))
+        );
+        assert!(
+            flood <= baseline + std::time::Duration::from_secs(2),
+            "{flood:?} against {baseline:?}"
+        );
+    }
 }

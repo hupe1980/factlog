@@ -28,7 +28,8 @@ keygen  prints a new signing key (keep it secret: factlog keygen > journal.key)
 pubkey  prints the public key of the signing key on stdin, for readers to trust
 
 --key   trust signatures by this public key (repeat for several); the journal then
-        ends at the last trusted signature, and records after it are not read
+        ends at the last trusted signature, and records after it are not read.
+        Without --key every signature is still checked; verify names the signers
 
 exit codes: 0 intact, 1 broken, truncated or forked, 2 usage or I/O error";
 
@@ -193,9 +194,13 @@ fn report(verified: &Verified, head: Option<&Head>, trusted: bool) {
         println!("ok: signed by a trusted key up to {}", verified.signed_head);
     } else if verified.signed_head.seq > 0 {
         println!(
-            "note: signed up to {} (pass --key to trust the signer)",
+            "note: signed up to {}, by no trusted key: a signature proves origin only if you \
+             trust its key (--key)",
             verified.signed_head
         );
+    }
+    for key in &verified.signers {
+        println!("signer: {key}");
     }
     if verified.unsigned > 0 && (trusted || verified.signed_head.seq > 0) {
         let what = if trusted {

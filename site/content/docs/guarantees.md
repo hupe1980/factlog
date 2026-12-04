@@ -27,8 +27,10 @@ Every guarantee below has a test that fails without it. The tests are in the
 
 ## What factlog does not protect
 
-- **A chain is not a signature.** Without signing, anyone who can write the storage can
-  append records or rewrite the whole chain. Sign, and publish heads.
+- **A chain is not a signature, and a signature is not a trusted key.** Without signing,
+  anyone who can write the storage can append records or rewrite the whole chain; without
+  trusted keys, they can sign their rewrite with a key of their own. Trust keys (or check
+  `signers()`), and publish heads.
 - **Cuts from the end** show only against a published head: a trusting reader just ends
   at an earlier signature.
 - **The signing key** writes records every reader trusts. Keep it out of the journal's

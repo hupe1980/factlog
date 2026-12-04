@@ -45,11 +45,13 @@ And because the journal is chained and signed, it is evidence, not just a log.
 ## What you get
 
 - **Verifiable by anyone.** JSON Lines with one canonical encoding; a broken chain refuses
-  to open and names the first broken record. A published head catches cut tails.
+  to open and names the first broken record. A published head catches cut tails. Audit a
+  copy straight from its bytes.
 - **Crash-safe.** Durable when `append` returns; a torn write never blocks the next start.
 - **A transactional outbox.** A fact names the deliveries it owes in its own record;
   restarts and takeovers resume every delivery, deduplicated by a stable id.
-- **Signed.** Ed25519 on every append; readers never see records written without the key.
+- **Signed.** Ed25519 on every append; readers that trust the key never see records
+  written without it, and every reader names the keys that signed.
 - **Erasure that holds.** Personal data lives in a spool under a salted reference; erasing
   it leaves a journal that still verifies.
 - **Failover without a protocol of its own:**

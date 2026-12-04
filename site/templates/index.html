@@ -62,7 +62,7 @@
     <a class="card" href="{{ get_url(path='@/docs/how-it-works.md') }}#the-chain"><h3>Verifiable by anyone</h3><p>JSON Lines with one canonical encoding. <code>sed -n 1p | sha256sum</code> checks a link.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#crash-safety"><h3>Crash-safe</h3><p>Durable when <code>append</code> returns; a torn write never blocks the next start.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/deliveries.md') }}"><h3>Transactional outbox</h3><p>A fact and what it owes are one write. Restarts and takeovers resume every delivery.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/signing.md') }}"><h3>Signed</h3><p>Ed25519 on every append. Readers never see records written without the key.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/signing.md') }}"><h3>Signed</h3><p>Ed25519 on every append. Readers that trust the key never see records written without it.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/object-store.md') }}"><h3>Failover on S3</h3><p>Create-only segments decide the one writer. A takeover deposes the old one.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/raft.md') }}"><h3>Raft group</h3><p>Three nodes, byte-identical journals, a new leader in about 0.6 s.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/personal-data.md') }}"><h3>Erasure that holds</h3><p>Personal data lives in a spool; the chain keeps a salted reference and stays verifiable.</p></a>
@@ -112,7 +112,7 @@
   <ul class="stats">
     <li><strong>10 000</strong><span>seeded runs of crashes, lost and ambiguous writes, takeovers</span></li>
     <li><strong>~0.6 s</strong><span>Raft takeover with the leader killed under load</span></li>
-    <li><strong>650 MB/s</strong><span>open and verify on a laptop SSD</span></li>
+    <li><strong>600+ MB/s</strong><span>open and verify on a laptop SSD</span></li>
     <li><strong>0</strong><span>lines of <code>unsafe</code>; no panic on any input</span></li>
   </ul>
   <p><a href="{{ get_url(path='@/docs/guarantees.md') }}">See every guarantee and its test →</a></p>

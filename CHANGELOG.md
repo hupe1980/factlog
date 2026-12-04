@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.0 (unreleased)
+
+### Added
+
+- `OpenOptions::open_bytes`: open a copy of a journal from its bytes, read-only, without a
+  key; it verifies like a directory open. `OpenOptions::spool` names the spool directory
+  (a copy has none unless given).
+- `signers()` on `Journal` and `ObjectJournal`, and `Verified::signers`: the keys that
+  signed, in order of first signature. `factlog verify` prints them.
+
+### Changed (breaking)
+
+- `unsigned()` and `Verified::unsigned` mean the same on every reader: records after the
+  last signature, read or left out. A read-only journal without trusted keys used to
+  report 0.
+- A read-only open ignores `sign_with`; it trusts only the keys given to `trust`.
+- `Journal::dir` and `Spool::dir` return `Option<&Path>` (`None` for a copy).
+
 ## 0.1.0 (2026-12-03)
 
 The first release.

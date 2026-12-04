@@ -1,6 +1,6 @@
 //! Ed25519 keys and what they sign.
 
-use std::{fmt, str::FromStr};
+use std::{collections::BTreeSet, fmt, str::FromStr};
 
 use ed25519_dalek::{Signature, Signer as _};
 
@@ -188,6 +188,26 @@ pub(crate) fn parse_signature(s: &[u8]) -> Option<[u8; 64]> {
     out[..32].copy_from_slice(&a);
     out[32..].copy_from_slice(&b);
     Some(out)
+}
+
+/// The distinct keys whose signature records a journal holds, in order of first signature.
+/// The set keeps a flood of distinct keys linear.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Signers {
+    keys: Vec<PublicKey>,
+    seen: BTreeSet<PublicKey>,
+}
+
+impl Signers {
+    pub(crate) fn add(&mut self, key: PublicKey) {
+        if self.seen.insert(key) {
+            self.keys.push(key);
+        }
+    }
+
+    pub(crate) fn keys(&self) -> &[PublicKey] {
+        &self.keys
+    }
 }
 
 /// The keys a reader trusts; empty means "check every signature against the key it names,

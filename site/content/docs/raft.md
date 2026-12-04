@@ -12,7 +12,7 @@ Three nodes survive one failure, five survive two. Consensus comes from
 
 ```toml
 [dependencies]
-factlog = { version = "0.1", features = ["raft"] }
+factlog = { version = "0.2", features = ["raft"] }
 ```
 
 ```rust

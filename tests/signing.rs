@@ -308,3 +308,108 @@ fn keys_never_show_their_secret() {
     assert!(format!("{k:?}").contains(&k.public_key().to_string()));
     assert!("x".repeat(64).parse::<SigningKey>().is_err());
 }
+
+/// Two well-chained records forged after the last signature.
+fn forged_tail(dir: &std::path::Path, k: &SigningKey) -> factlog::Head {
+    let mut journal = signed(dir, k);
+    let head = journal.append(Fact::new("k", b"x".to_vec())).unwrap();
+    drop(journal);
+    let mut lines = text(&lines(dir));
+    for seq in [3, 4] {
+        lines.push(format!(
+            "{{\"v\":1,\"seq\":{seq},\"term\":1,\"time\":\"2026-12-01T00:00:00.000Z\",\"kind\":\"forged\",\"prev\":\"{}\",\"json\":1}}\n",
+            "0".repeat(64)
+        ));
+    }
+    std::fs::write(file(dir), relink(&lines)).unwrap();
+    head
+}
+
+#[test]
+fn every_reader_counts_the_same_unsigned_records_and_signers() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = key(1);
+    let signed_head = forged_tail(dir.path(), &k);
+    let signers = [k.public_key()];
+
+    // Without trusted keys every reader reads the tail and counts it.
+    let directory = Journal::open_read_only(dir.path()).unwrap();
+    let copy = Journal::options().open_bytes(bytes(dir.path())).unwrap();
+    let stream = verify(&bytes(dir.path())[..]).unwrap();
+    for (head, signed, unsigned, keys) in [
+        (
+            directory.head(),
+            directory.signed_head(),
+            directory.unsigned(),
+            directory.signers(),
+        ),
+        (
+            copy.head(),
+            copy.signed_head(),
+            copy.unsigned(),
+            copy.signers(),
+        ),
+        (
+            stream.head,
+            stream.signed_head,
+            stream.unsigned,
+            &stream.signers[..],
+        ),
+    ] {
+        assert_eq!(
+            (head.seq, signed, unsigned, keys),
+            (4, signed_head, 2, &signers[..])
+        );
+    }
+
+    // With them every reader ends at the signature and counts what it left out.
+    let directory = trusting(dir.path(), &signers).unwrap();
+    let copy = Journal::options()
+        .trust(signers[0])
+        .open_bytes(bytes(dir.path()))
+        .unwrap();
+    let stream = Verifier::new()
+        .trust(signers[0])
+        .verify(&bytes(dir.path())[..])
+        .unwrap();
+    for (head, unsigned, keys) in [
+        (directory.head(), directory.unsigned(), directory.signers()),
+        (copy.head(), copy.unsigned(), copy.signers()),
+        (stream.head, stream.unsigned, &stream.signers[..]),
+    ] {
+        assert_eq!((head, unsigned, keys), (signed_head, 2, &signers[..]));
+    }
+}
+
+#[test]
+fn a_writer_without_a_key_counts_its_appends_as_unsigned() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = common::filled(dir.path(), 2);
+    assert_eq!(journal.unsigned(), 2);
+    journal.append(Fact::new("k", Vec::new())).unwrap();
+    assert_eq!((journal.unsigned(), journal.signers().len()), (3, 0));
+
+    // A signing writer adopts them: nothing is unsigned any more.
+    drop(journal);
+    let k = key(1);
+    let journal = signed(dir.path(), &k);
+    assert_eq!(
+        (journal.unsigned(), journal.signers()),
+        (0, &[k.public_key()][..])
+    );
+}
+
+#[test]
+fn a_reader_ignores_its_signing_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (key(1), key(2));
+    signed(dir.path(), &a)
+        .append(Fact::new("k", Vec::new()))
+        .unwrap();
+    let reader = Journal::options()
+        .read_only(true)
+        .sign_with(b)
+        .open(dir.path())
+        .unwrap();
+    assert_eq!(reader.signers(), [a.public_key()]);
+}

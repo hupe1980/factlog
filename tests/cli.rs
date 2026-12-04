@@ -208,6 +208,15 @@ fn keys_from_the_command_line() {
     let out = factlog(&["verify", path, "--key", &public]);
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
     assert!(stdout(&out).contains(&format!("signed by a trusted key up to {head}")));
+    assert!(stdout(&out).contains(&format!("\nsigner: {public}\n")));
+    let out = factlog(&["verify", path]);
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "ok: 2 records, head {head}\nnote: signed up to {head}, by no trusted key: a \
+             signature proves origin only if you trust its key (--key)\nsigner: {public}\n"
+        )
+    );
     let other = factlog::SigningKey::from_bytes(&[9; 32])
         .public_key()
         .to_string();

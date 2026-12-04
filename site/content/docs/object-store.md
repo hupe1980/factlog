@@ -12,7 +12,7 @@ no lease, no clock, no heartbeat, no replication protocol.
 
 ```toml
 [dependencies]
-factlog      = { version = "0.1", features = ["object-store"] }
+factlog      = { version = "0.2", features = ["object-store"] }
 object_store = { version = "0.14", features = ["aws"] }   # or gcp, azure, fs
 ```
 

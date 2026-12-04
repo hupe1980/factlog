@@ -1,6 +1,6 @@
 +++
 title = "The journal"
-description = "Open, append, batch and read a factlog journal; fold it with snapshots; what crash safety means; limits and measured throughput."
+description = "Open, append, batch and read a factlog journal; open a copy from its bytes; fold it with snapshots; what crash safety means; limits and measured throughput."
 weight = 30
 +++
 
@@ -18,7 +18,22 @@ let journal = Journal::options().create(true).open("data/journal")?;
 Opening **verifies the whole chain**. A journal whose chain breaks refuses to open and
 names the first broken record, so you never fold a history that was changed. One writer
 holds the directory's lock until it is dropped; any number of read-only handles can read
-beside it.
+beside it. A read-only open needs no signing key.
+
+## Open a copy
+
+A backup, a download, a copy from another host: open its bytes, with no directory and no
+key. It verifies like a directory open (trusted keys included) and is read-only.
+
+```rust
+let bytes = std::fs::read("backup/journal.jsonl")?;
+let copy = Journal::options().spool("backup/spool").open_bytes(bytes)?;
+copy.check(&published)?;                          // not cut, not rewritten
+println!("signed by {:?}", copy.signers());
+```
+
+Without `spool`, the copy's spool finds no entry. A copy has no snapshots: fold it from
+the first record.
 
 ## Append
 
@@ -93,7 +108,7 @@ every flush is `F_FULLFSYNC`; 200-byte bodies):
 | single durable appends | ~250 |
 | batches of 100 | ~24 000 |
 | batches of 1 000 | ~200 000 |
-| open and verify | ~1 400 000 (620–650 MB/s) |
+| open and verify, a directory or a copy's bytes | ~1 400 000 (610–650 MB/s) |
 
 Every append waits for the disk, so the batch size decides throughput. Opening reads the
 whole file and keeps 16 bytes per record in memory: tens of millions of records fit.

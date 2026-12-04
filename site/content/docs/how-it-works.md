@@ -35,8 +35,9 @@ readers can never disagree on what a line says.
 ## What a chain cannot prove
 
 A chain shows that nothing **before** the last record changed. It cannot show that
-nothing was **cut** from the end: a journal missing its last record looks exactly like
-one that was never longer, which is also what a crash mid-write leaves.
+nothing was **cut** from the end, or that the last record itself is unchanged: no later
+link covers it. A journal missing its last record looks exactly like one that was never
+longer, which is also what a crash mid-write leaves.
 
 So factlog gives you the **head**, the last sequence number and digest. Publish it where
 the writer cannot rewrite it, and [`check`](https://docs.rs/factlog/latest/factlog/struct.Journal.html#method.check)

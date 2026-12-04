@@ -624,6 +624,14 @@ async fn signed_object_journals_cut_and_refuse_forged_tails() {
     );
     put(&store, &segment(next), forged.into_bytes()).await;
 
+    let naive = ObjectJournal::open_read_only(store.clone(), PREFIX)
+        .await
+        .unwrap();
+    assert_eq!(
+        (naive.head().seq, naive.unsigned(), naive.signers()),
+        (head.seq + 1, 1, &[k.public_key()][..])
+    );
+
     let trusting = ObjectJournal::options()
         .read_only(true)
         .trust(k.public_key())
@@ -693,6 +701,8 @@ async fn a_takeover_between_signing_instances() {
         (reader.unsigned(), reader.signed_head()),
         (0, reader.head())
     );
+    assert_eq!(reader.signers(), [a.public_key(), b.public_key()]);
+    assert_eq!(second.signers(), [a.public_key(), b.public_key()]);
     assert_eq!(
         reader.latest_snapshot().await.unwrap().unwrap().state(),
         b"state"
