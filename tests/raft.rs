@@ -79,6 +79,17 @@ impl Group {
         panic!("no leader");
     }
 
+    /// Appends on the current leader. A slow machine can elect a new leader between finding
+    /// one and appending; the refused append was never written, so it is sent again.
+    async fn append(&self, fact: Fact) -> factlog::Head {
+        loop {
+            match self.leader().await.append(fact.clone()).await {
+                Err(Error::NotLeader { .. }) => {}
+                result => return result.unwrap(),
+            }
+        }
+    }
+
     /// Waits until every running node has applied the same head, and returns the journals.
     async fn converged(&self) -> Vec<Vec<u8>> {
         for _ in 0..400 {
@@ -195,9 +206,8 @@ async fn a_follower_points_at_the_leader() {
 async fn a_signing_group_writes_identical_signatures() {
     let key = SigningKey::from_bytes(&[7; 32]);
     let group = Group::start(fast().sign_with(key.clone())).await;
-    let leader = group.leader().await;
     for i in 0..3u8 {
-        leader.append(Fact::new("k", vec![i])).await.unwrap();
+        group.append(Fact::new("k", vec![i])).await;
     }
     let journals = group.converged().await;
     assert!(all_equal(&journals));
@@ -215,21 +225,12 @@ async fn a_restarted_node_neither_loses_nor_doubles_records() {
         let leader = group.leader().await.id();
         let follower = (1..=3).find(|&id| id != leader).unwrap();
         for i in 0..5u8 {
-            group
-                .node(leader)
-                .append(Fact::new("k", vec![i]))
-                .await
-                .unwrap();
+            group.append(Fact::new("k", vec![i])).await;
         }
         group.converged().await;
         group.stop(follower).await;
         for i in 5..10u8 {
-            group
-                .leader()
-                .await
-                .append(Fact::new("k", vec![i]))
-                .await
-                .unwrap();
+            group.append(Fact::new("k", vec![i])).await;
         }
         group.restart(follower).await;
         let journals = group.converged().await;
@@ -246,11 +247,7 @@ async fn an_isolated_node_catches_up_by_snapshot() {
     let lagging = (1..=3).find(|&id| id != leader).unwrap();
     group.network.isolate(lagging);
     for i in 0..12u8 {
-        group
-            .node(leader)
-            .append(Fact::new("k", vec![i]))
-            .await
-            .unwrap();
+        group.append(Fact::new("k", vec![i])).await;
     }
     group.network.heal(lagging);
     let journals = group.converged().await;

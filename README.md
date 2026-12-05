@@ -51,7 +51,8 @@ And because the journal is chained and signed, it is evidence, not just a log.
 - **A transactional outbox.** A fact names the deliveries it owes in its own record;
   restarts and takeovers resume every delivery, deduplicated by a stable id.
 - **Signed.** Ed25519 on every append; readers that trust the key never see records
-  written without it, and every reader names the keys that signed.
+  written without it. The same key signs your own messages, which never pass for journal
+  signatures.
 - **Erasure that holds.** Personal data lives in a spool under a salted reference; erasing
   it leaves a journal that still verifies.
 - **Failover without a protocol of its own:**

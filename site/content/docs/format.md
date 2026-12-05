@@ -128,6 +128,14 @@ one:
 The test key of the vectors is 32 bytes of `0x42`; its public key is in
 [`vectors/signed.pub`](https://github.com/hupe1980/factlog/blob/main/vectors/signed.pub). Never use it for anything else.
 
+### Message signatures
+
+`SigningKey::sign(context, message)` signs, with pure Ed25519, the 16 bytes
+`factlog/v1/sign\n`, the length of the context in bytes as 8 bytes big-endian, the context
+(UTF-8) and the message. Verify it over the same bytes, strictly as above; its prefix keeps
+it from passing for a head or snapshot signature. [`vectors/message.sig`](https://github.com/hupe1980/factlog/blob/main/vectors/message.sig)
+holds one by the test key, with the signed bytes.
+
 ## Beside the journal
 
 These files live in the same directory. They are not part of the chain.
@@ -169,7 +177,7 @@ consensus state; it is not part of the format.
 
 ## Test vectors
 
-[`vectors/MANIFEST`](https://github.com/hupe1980/factlog/blob/main/vectors/MANIFEST) lists every file and what a checker must say about it:
+[`vectors/MANIFEST`](https://github.com/hupe1980/factlog/blob/main/vectors/MANIFEST) lists every journal file and what a checker must say about it (its header describes the others):
 intact journals with their heads, unfinished appends, and one file per way a journal can
 break. [`vectors/intact.heads`](https://github.com/hupe1980/factlog/blob/main/vectors/intact.heads) lists the head after each record of
 `intact.jsonl`. A conforming checker agrees with every line of both.

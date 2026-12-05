@@ -42,7 +42,8 @@
 //!   [`Journal::owed`] and [`Journal::settle`] make the journal a transactional outbox.
 //! - **Signing.** [`OpenOptions::sign_with`] signs every append with Ed25519; readers that
 //!   [`trust`](OpenOptions::trust) the public key never read records written without it;
-//!   [`Journal::signers`] names the keys that signed.
+//!   [`Journal::signers`] names the keys that signed. The same key signs your own
+//!   messages ([`SigningKey::sign`]); none passes for a journal signature.
 //! - **Erasure that holds.** Bytes that name a person go to the [`Spool`]; the record keeps
 //!   a salted [`SpoolRef`] that reveals nothing once the entry is erased.
 //!
@@ -80,7 +81,7 @@ pub use digest::Digest;
 pub use error::{Error, Reason};
 pub use head::Head;
 pub use journal::{Journal, OpenOptions, Records};
-pub use keys::{PublicKey, SigningKey};
+pub use keys::{PublicKey, Signature, SigningKey};
 pub use ledger::{Outcome, Owed};
 pub use record::{Fact, Record};
 pub use snapshot::Snapshot;

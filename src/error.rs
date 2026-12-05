@@ -114,8 +114,10 @@ pub enum Error {
     Clock,
     /// A spool entry's bytes do not match its reference.
     SpoolCorrupt(SpoolRef),
-    /// Text is not a valid head, digest or spool reference.
+    /// Text is not a valid head, digest, key, signature or spool reference.
     Parse(&'static str),
+    /// A message signature does not verify ([`PublicKey::verify`](crate::PublicKey::verify)).
+    Signature,
 }
 
 impl Error {
@@ -239,6 +241,9 @@ impl fmt::Display for Error {
             Error::Clock => f.write_str("the clock is outside 1970..9999"),
             Error::SpoolCorrupt(r) => write!(f, "spool entry {r} does not match its reference"),
             Error::Parse(what) => write!(f, "not a valid {what}"),
+            Error::Signature => {
+                f.write_str("the signature does not verify for this key, context and message")
+            }
         }
     }
 }

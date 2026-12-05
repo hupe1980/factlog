@@ -6,7 +6,8 @@
 # ignored. "broken" files fail at record <seq> for <reason>. "trusted" files verify when
 # only signed.pub (the published test key) is trusted, ending at <seq> with <unsigned>
 # records after the last signature. intact.heads lists the head after every record of
-# intact.jsonl.
+# intact.jsonl. message.sig is a message signature by the test key: its context, message,
+# signed bytes (hex) and signature.
 intact.jsonl                    ok      6
 torn.jsonl                      ok      6    20
 prev.jsonl                      broken  4    prev

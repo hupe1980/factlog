@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.1 (2026-12-05)
+
+### Added
+
+- `SigningKey::sign(context, message)` and `PublicKey::verify`: sign the service's own
+  messages with the journal's key. The signed bytes carry a prefix of their own, so no
+  message signature passes for a journal head or snapshot.
+- `Signature`: 64 bytes, hex text, serde as a string. `PublicKey::from_bytes` is public.
+- `Error::Signature`; the vector `vectors/message.sig`.
+
 ## 0.2.0 (2026-12-04)
 
 ### Added

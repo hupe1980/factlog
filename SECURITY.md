@@ -8,7 +8,8 @@ Please do not open a public issue. You will get an acknowledgement within five w
 
 A vulnerability is anything that lets a changed, cut or reordered journal verify, makes two
 readers see different records in the same bytes, lets two writers both append, loses an
-acknowledged record, or keeps erased spool bytes readable.
+acknowledged record, lets a message signature pass for a journal signature, or keeps
+erased spool bytes readable.
 
 ## Scope
 

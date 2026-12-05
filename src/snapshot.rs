@@ -2,8 +2,8 @@
 
 use crate::{
     Digest, Head, PublicKey, SigningKey,
-    digest::{parse_hex32, push_hex},
-    keys::{Trust, parse_signature},
+    digest::parse_hex32,
+    keys::{Signature, Trust},
     record::Cursor,
 };
 
@@ -68,12 +68,10 @@ pub(crate) fn seq_of(name: &str) -> Option<u64> {
 pub(crate) fn encode(head: Head, state: &[u8], key: Option<&SigningKey>) -> Vec<u8> {
     let state_digest = Digest::of(state);
     let signature = key.map(|key| {
-        let mut sig = Vec::with_capacity(128);
-        push_hex(&mut sig, &key.sign_snapshot(&head, &state_digest));
         format!(
             ",\"key\":\"{}\",\"sig\":\"{}\"",
             key.public_key(),
-            String::from_utf8_lossy(&sig)
+            key.sign_snapshot(&head, &state_digest)
         )
     });
     let mut data = format!(
@@ -102,7 +100,7 @@ pub(crate) fn parse<'a>(data: &'a [u8], trust: &Trust) -> Option<(Head, &'a [u8]
     let signature = if c.literal(b",\"key\":\"", "").is_ok() {
         let key = PublicKey::from_bytes(parse_hex32(c.string("").ok()?)?);
         c.literal(b",\"sig\":\"", "").ok()?;
-        Some((key, parse_signature(c.string("").ok()?)?))
+        Some((key, Signature::parse(c.string("").ok()?)?))
     } else {
         None
     };

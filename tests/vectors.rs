@@ -233,6 +233,40 @@ fn reason(keyword: &str) -> fn(&Reason) -> bool {
     }
 }
 
+/// A message signature by the test key: `SigningKey::sign`'s bytes, for peers without factlog.
+fn message_sig() -> String {
+    let hex = |b: &[u8]| {
+        b.iter().fold(String::new(), |mut s, b| {
+            std::fmt::Write::write_fmt(&mut s, format_args!("{b:02x}")).unwrap();
+            s
+        })
+    };
+    let (context, message) = ("example.report", &b"load 0.42"[..]);
+    let mut signed = b"factlog/v1/sign\n".to_vec();
+    signed.extend_from_slice(&(context.len() as u64).to_be_bytes());
+    signed.extend_from_slice(context.as_bytes());
+    signed.extend_from_slice(message);
+    let signature = test_key().sign(context, message);
+    test_key()
+        .public_key()
+        .verify(context, message, &signature)
+        .unwrap();
+    format!(
+        "context   {context}\nmessage   {}\nsigned    {}\nsignature {signature}\n",
+        hex(message),
+        hex(&signed)
+    )
+}
+
+#[test]
+fn message_signature_is_reproduced() {
+    let path = vectors().join("message.sig");
+    if std::env::var_os("FACTLOG_BLESS").is_some() {
+        fs::write(&path, message_sig()).unwrap();
+    }
+    assert_eq!(fs::read_to_string(path).unwrap(), message_sig());
+}
+
 #[test]
 fn vectors_are_reproduced_and_verify_as_listed() {
     let dir = vectors();

@@ -15,7 +15,8 @@ Every guarantee below has a test that fails without it. The tests are in the
 |---|---|---|
 | A change before the last record is found and named | `prev` is the SHA-256 of the previous line; every open and read checks every link | property tests flip, insert and delete bytes at random |
 | A cut or rewritten tail is found | `check` against a published head: *truncated* or *forked* | head tests on every backend |
-| Records written without the key are never read | Ed25519 on every append; trusting readers stop at the last trusted signature | a forged, well-chained outcome at the tail, on files and object stores; vectors checked with an independent Ed25519 implementation |
+| Records written without the key are never read | Ed25519 on every append; trusting readers stop at the last trusted signature | a forged, well-chained outcome at the tail, on files and object stores; signed vectors |
+| A message signature never passes for a journal signature | `sign` signs behind a prefix of its own, `factlog/v1/sign\n` | a message signature over a head's bytes breaks the journal; vector `message.sig` |
 | One encoding per record | a strict parser; whitespace, member order, duplicates, uppercase hex, `\r\n` are broken | canonical-encoding tests and vectors |
 | An append is durable when it returns | one `fsync` per append or batch (`F_FULLFSYNC` on Apple) | crash tests at every cut point |
 | A crash never blocks the next start | an unfinished line is dropped by the next writer, ignored by readers | every cut point of the last record |
@@ -52,5 +53,6 @@ Every guarantee below has a test that fails without it. The tests are in the
 Report privately through
 [GitHub private vulnerability reporting](https://github.com/hupe1980/factlog/security/advisories/new);
 please do not open a public issue. Anything that lets a changed, cut or reordered journal
-verify, lets two writers both append, loses an acknowledged record, or keeps erased spool
-bytes readable is a vulnerability.
+verify, makes two readers see different records in the same bytes, lets two writers both
+append, loses an acknowledged record, lets a message signature pass for a journal
+signature, or keeps erased spool bytes readable is a vulnerability.

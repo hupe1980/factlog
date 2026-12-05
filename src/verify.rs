@@ -4,8 +4,8 @@ use std::io::{self, BufRead, BufReader, Read};
 
 use crate::{
     Digest, Error, Head, MAX_LINE_BYTES, Owed, PublicKey, Reason, SigningKey,
-    digest::{parse_hex32, push_hex},
-    keys::{SIGNED, Signers, Trust, parse_signature},
+    digest::parse_hex32,
+    keys::{SIGNED, Signature, Signers, Trust},
     ledger::Ledger,
     record::{self, Cursor, Parsed},
 };
@@ -248,7 +248,7 @@ fn signature(record: &Parsed, before: &Head) -> Result<PublicKey, Reason> {
         c.literal(b"{\"key\":\"", "").ok()?;
         let key = parse_hex32(c.string("").ok()?)?;
         c.literal(b",\"sig\":\"", "").ok()?;
-        let sig = parse_signature(c.string("").ok()?)?;
+        let sig = Signature::parse(c.string("").ok()?)?;
         c.literal(b"}", "").ok()?;
         c.rest()
             .is_empty()
@@ -264,12 +264,10 @@ fn signature(record: &Parsed, before: &Head) -> Result<PublicKey, Reason> {
 
 /// The body of a signature record by `key` over `head`.
 pub(crate) fn signature_body(key: &SigningKey, head: &Head) -> String {
-    let mut sig = Vec::with_capacity(128);
-    push_hex(&mut sig, &key.sign_head(head));
     format!(
         "{{\"key\":\"{}\",\"sig\":\"{}\"}}",
         key.public_key(),
-        String::from_utf8_lossy(&sig)
+        key.sign_head(head)
     )
 }
 
