@@ -90,9 +90,10 @@ rejected on every node alike with `Error::Rejected`.
 
 - **Leader dies or is cut off.** The others elect a new leader. A leader that no quorum
   has acknowledged within openraft's lease (the longest election timeout) stops leading:
-  `is_leader()` turns false **before** the followers may elect a rival, and its pending
-  appends fail with `Error::TimedOut`. The outcome is unknown, like a lost write, so check
-  or retry with facts your fold recognizes twice.
+  `is_leader()` turns false **before** the followers may elect a rival. Its pending
+  appends fail with `Error::TimedOut` after two election timeouts without a quorum. The
+  outcome is unknown, like a lost write, so check or retry with facts your fold recognizes
+  twice.
 - **Node restarts.** It cuts its journal back to its last snapshot and re-applies its
   committed log before it rejoins; no record is lost or written twice.
 - **Node fell behind.** It installs a snapshot from the leader, but only if the bytes

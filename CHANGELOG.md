@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.3.1 (2026-12-05)
+
+### Fixed
+
+- Raft: `catch_up` on a follower asks the leader for a read index (openraft's
+  `ReadIndex`). It could return early on a message the leader sent before the call.
+- Raft: a busy leader's appends no longer fail with `Error::TimedOut` when its
+  acknowledgements are late; they give up after two election timeouts without a quorum,
+  or once the node is deposed. `is_leader()` keeps the strict lease.
+- Releases run the full CI (every OS, MSRV, deny, drill) before publishing.
+
 ## 0.3.0 (2026-12-05)
 
 ### Fixed

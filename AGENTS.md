@@ -31,7 +31,7 @@ measured numbers.
 ## Release
 
 Set the version in `Cargo.toml` and turn `## x.y.z (unreleased)` in `CHANGELOG.md` into
-`## x.y.z`, then push the tag `vx.y.z`. `.github/workflows/release.yml` checks, publishes
+`## x.y.z`, then push the tag `vx.y.z`. `.github/workflows/release.yml` runs the full CI, checks, publishes
 to crates.io by trusted publishing (environment `crates-io`, no stored token) and creates
 the GitHub release from the changelog entry.
 

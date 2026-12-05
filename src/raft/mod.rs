@@ -56,7 +56,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::Stream;
 use openraft::{
-    Config, Raft, RaftMetrics, ReadPolicy, ServerState, SnapshotPolicy, alias::InstantOf,
+    Config, Raft, RaftMetrics, ReadPolicy, SnapshotPolicy,
     async_runtime::watch::WatchReceiver as _, impls::BasicNode,
 };
 use serde::{Deserialize, Serialize};
@@ -223,6 +223,7 @@ impl RaftOptions {
 /// One node of a replicated journal; see the [module docs](self).
 pub struct RaftJournal {
     id: u64,
+    ask: Ask,
     dir: PathBuf,
     raft: Raft<TypeConfig, StateMachine>,
     state: StateMachine,
@@ -239,6 +240,17 @@ impl fmt::Debug for RaftJournal {
             .finish_non_exhaustive()
     }
 }
+
+/// Sends a request of factlog's own (a read index) through the caller's transport.
+type Ask = Arc<
+    dyn Fn(
+            u64,
+            String,
+            Vec<u8>,
+        ) -> futures_util::future::BoxFuture<'static, std::io::Result<Vec<u8>>>
+        + Send
+        + Sync,
+>;
 
 fn raft_error(e: impl fmt::Display) -> Error {
     Error::Raft(e.to_string())
@@ -301,14 +313,21 @@ impl RaftJournal {
         }
         .validate()
         .map_err(raft_error)?;
-        let network = Network {
-            transport: Arc::new(transport),
+        let transport = Arc::new(transport);
+        let ask: Ask = {
+            let transport = Arc::clone(&transport);
+            Arc::new(move |to, address, message| {
+                let transport = Arc::clone(&transport);
+                Box::pin(async move { transport.send(to, &address, message).await })
+            })
         };
+        let network = Network { transport };
         let raft = Raft::new(id, Arc::new(config), network, log, state.clone())
             .await
             .map_err(raft_error)?;
         Ok(Arc::new(RaftJournal {
             id,
+            ask,
             dir: dir.to_path_buf(),
             raft,
             state,
@@ -394,7 +413,7 @@ impl RaftJournal {
 
     /// Whether this node leads its group now: a quorum acknowledged it within openraft's
     /// leader lease (the longest election timeout). The followers refuse to elect a rival
-    /// for as long, so a leader cut off from its group stops leading here first, and its
+    /// for as long, so a leader cut off from its group stops leading here first. Its
     /// pending appends fail with [`Error::TimedOut`] instead of hanging.
     #[must_use]
     pub fn is_leader(&self) -> bool {
@@ -472,19 +491,24 @@ impl RaftJournal {
         >,
         Error,
     > {
-        // A leader that loses its lease (cut off from its group) cannot commit: fail at once
-        // instead of waiting out the timeout, so the caller can turn to the new leader.
+        // A leader cut off from its group cannot commit: fail early instead of waiting out
+        // the timeout, so the caller can turn to the new leader. A loaded leader's acks are
+        // merely late, so give up only after two leases without a quorum, or once deposed.
         let leading = self.is_leader();
         let write = tokio::time::timeout(self.append_timeout, self.raft.client_write(batch));
-        let lease_lost = async {
+        let cut_off = async {
             loop {
                 tokio::time::sleep(self.lease / 2).await;
-                if leading && !self.is_leader() {
+                let status = self.status();
+                let acked = status
+                    .last_quorum_ack
+                    .is_some_and(|at| at.elapsed() < self.lease * 2);
+                if leading && (status.role != Role::Leader || !acked) {
                     return;
                 }
             }
         };
-        match futures_util::future::select(pin!(write), pin!(lease_lost)).await {
+        match futures_util::future::select(pin!(write), pin!(cut_off)).await {
             futures_util::future::Either::Left((Ok(written), _)) => {
                 Ok(written.map(|response| response.data))
             }
@@ -591,56 +615,58 @@ impl RaftJournal {
         })
     }
 
-    /// Waits until this node has applied what its group committed, and returns its head.
-    /// On the leader it confirms its leadership with a quorum first. Elsewhere it waits to
-    /// hear from a leader after this call began, then applies what that leader had
-    /// committed. Use it after a restart to tell "nothing journaled" from "not caught up".
+    /// Waits until this node has applied everything its group committed before the call,
+    /// and returns its head. The leader confirms its leadership with a quorum (openraft's
+    /// `ReadIndex`); another node asks the leader for that index and applies up to it. Use it
+    /// after a restart to tell "nothing journaled" from "not caught up yet".
     ///
     /// # Errors
     ///
-    /// [`Error::TimedOut`] when no leader is reached within `timeout`, [`Error::Raft`]
-    /// when the node stopped.
+    /// [`Error::TimedOut`] when no leader answers within `timeout`.
     pub async fn catch_up(&self, timeout: Duration) -> Result<Head, Error> {
-        tokio::time::timeout(timeout, self.caught_up())
-            .await
-            .map_err(|_| Error::TimedOut)?
+        tokio::time::timeout(timeout, async {
+            loop {
+                if let Some(index) = self.read_index().await {
+                    return self.applied(index).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| Error::TimedOut)?
     }
 
-    async fn caught_up(&self) -> Result<Head, Error> {
-        let start = <InstantOf<TypeConfig> as openraft::Instant>::now();
+    /// The read index from the leader, if one answers.
+    async fn read_index(&self) -> Option<u64> {
+        let leader = self.leader()?;
+        if leader == self.id {
+            let read = self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await;
+            return read.ok().map(|read| read.index());
+        }
+        let address = self.metrics(|m| {
+            m.membership_config
+                .membership()
+                .get_node(&leader)
+                .map(|node| node.addr.clone())
+        })?;
+        let answer = (self.ask)(leader, address, wire::encode(&Request::ReadIndex)).await;
+        match serde_json::from_slice(&answer.ok()?) {
+            Ok(Response::ReadIndex(index)) => Some(index),
+            _ => None,
+        }
+    }
+
+    /// Waits until this node applied the log up to `index`.
+    async fn applied(&self, index: u64) -> Result<Head, Error> {
         let mut metrics = self.raft.metrics();
-        let mut target = None;
-        loop {
-            let leading = {
-                let m = metrics.borrow_watched();
-                if target.is_none()
-                    && m.last_leader_contact
-                        .is_some_and(|t| t.into_inner() >= start)
-                {
-                    target = Some(m.cluster_committed.map(|id| id.index));
-                }
-                if let Some(target) = target
-                    && m.last_applied.map(|id| id.index) >= target
-                {
-                    return Ok(self.head());
-                }
-                m.state == ServerState::Leader
-            };
-            if leading {
-                if self
-                    .raft
-                    .ensure_linearizable(ReadPolicy::ReadIndex)
-                    .await
-                    .is_ok()
-                {
-                    return Ok(self.head());
-                }
-                // Deposed meanwhile: wait for the next leader.
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                continue;
-            }
+        while metrics
+            .borrow_watched()
+            .last_applied
+            .is_none_or(|id| id.index < index)
+        {
             metrics.changed().await.map_err(raft_error)?;
         }
+        Ok(self.head())
     }
 
     /// Settles owed deliveries, replicated like an append.
@@ -681,6 +707,12 @@ impl RaftJournal {
                 Ok(result) => Response::Vote(result),
                 Err(e) => Response::Error(e.to_string()),
             },
+            Ok(Request::ReadIndex) => {
+                match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+                    Ok(read) => Response::ReadIndex(read.index()),
+                    Err(e) => Response::Error(e.to_string()),
+                }
+            }
             Ok(Request::Snapshot { vote, meta, data }) => match Request::snapshot_data(&data) {
                 Err(e) => Response::Error(e),
                 Ok(data) => {

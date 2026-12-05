@@ -50,6 +50,8 @@ pub(crate) enum Request {
         meta: SnapshotMetaOf<TypeConfig>,
         data: String,
     },
+    /// A follower asks the leader for a read index (openraft's `ReadIndex`).
+    ReadIndex,
 }
 
 /// [`AppendResult`] on the wire: openraft leaves its encoding to the transport.
@@ -86,6 +88,8 @@ pub(crate) enum Response {
     Append(WireAppend),
     Vote(VoteResponse<TypeConfig>),
     Snapshot(SnapshotResponse<TypeConfig>),
+    /// The log index a reader must have applied to see everything committed.
+    ReadIndex(u64),
     Error(String),
 }
 

@@ -17,6 +17,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
   check:
     name: Check
     runs-on: ubuntu-latest
@@ -39,12 +43,11 @@ jobs:
           if grep -q "^## $version (unreleased)" CHANGELOG.md; then
             echo "::error::CHANGELOG.md still marks $version as unreleased"; exit 1
           fi
-      - run: cargo test --locked --all-features
       - run: cargo publish --locked --dry-run
 
   publish:
     name: Publish to crates.io
-    needs: check
+    needs: [ci, check]
     runs-on: ubuntu-latest
     environment:
       name: crates-io
