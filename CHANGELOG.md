@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 (2026-12-05)
+
+### Changed
+
+- Raft: the leader retries a down voter after 200 ms, doubling to every 30 s, instead of
+  every 200 ms to 1 s, so an outage logs openraft's warnings a few times instead of about
+  twice a second. A voter that answers heartbeats again is caught up at once.
+
 ## 0.4.0 (2026-12-05)
 
 ### Added

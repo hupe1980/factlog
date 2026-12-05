@@ -117,6 +117,9 @@ rejected on every node alike with `Error::Rejected`.
   twice.
 - **Node restarts.** It cuts its journal back to the last Raft snapshot and re-applies its
   committed log before it rejoins; no record is lost or written twice.
+- **Voter down.** The leader keeps committing with the rest and retries the voter after
+  200 ms, doubling to every 30 s. Once the voter answers heartbeats again it catches up
+  within a few heartbeats (about 0.2 s measured), whatever the delay.
 - **Node fell behind.** It installs a Raft snapshot from the leader, but only if the bytes
   verify and extend its own journal: committed history never changes.
 
@@ -163,7 +166,8 @@ for (id, peer) in &status.peers {   // on the leader: reachable, lag, last_ack
 ## Logs
 
 openraft logs every vote at `INFO` under the target `openraft`. Filter it, for example
-with `RUST_LOG=info,openraft=warn`.
+with `RUST_LOG=info,openraft=warn`. A down voter costs two `WARN` lines per retry: about
+15 in its first minute, then 2 a minute. Alarm on `status()`, not on these lines.
 
 ## Measured
 

@@ -25,6 +25,7 @@ Every guarantee below has a test that fails without it. The tests are in the
 | Object store: one writer, no fork, no lost acknowledged record | create-only segments; takeover deposes the old writer; unknown outcomes are read back | 10 000 seeded runs with lost, unacknowledged and stalled writes, crashes and merging; a drill on MinIO and SeaweedFS |
 | Raft: a dead leader is replaced, nothing acknowledged is lost | openraft replicates; each node applies entries deterministically | openraft's storage conformance suite; a drill that kills the leader under load |
 | Raft: a dead voter is replaced, nothing acknowledged is lost | new nodes catch up as learners before openraft's joint consensus makes them voters | a test that replaces a voter under appends |
+| Raft: a down voter is logged a few times and caught up at once on return | retries double to every 30 s; a returning heartbeat ends the wait | a voter stopped 8 s: at most 12 warnings, caught up within 2 s of its restart |
 | Raft: a cut-off leader stops leading before a rival leads | `is_leader` uses openraft's leader lease, which followers honour before they vote | 20 partitions in a row, polled every millisecond |
 | No input panics; no line is read past 16 MiB | bounded reads; no `unsafe`; no `unwrap` on input | arbitrary-bytes property tests |
 

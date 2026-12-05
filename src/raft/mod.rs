@@ -46,6 +46,9 @@
 //!   [`set_voters`](RaftJournal::set_voters) on the leader without the old one.
 //! - **Logs.** openraft logs every vote at `INFO` under the target `openraft`. Filter it, for
 //!   example with `RUST_LOG=info,openraft=warn`.
+//! - **A voter down.** The leader retries it after 200 ms, doubling to every 30 s, and logs
+//!   two `WARN` lines per retry. A voter that answers heartbeats again catches up at once.
+//!   Alarm on [`status`](RaftJournal::status), not on the lines.
 //!
 //! [openraft]: https://docs.rs/openraft
 
@@ -319,6 +322,7 @@ impl RaftJournal {
             election_timeout_max: millis(options.election.1),
             snapshot_policy: SnapshotPolicy::LogsSinceLast(options.snapshot_every),
             max_in_snapshot_log_to_keep: 0,
+            backoff: Some(BACKOFF.into()),
             ..Config::default()
         }
         .validate()
@@ -335,7 +339,7 @@ impl RaftJournal {
         let raft = Raft::new(id, Arc::new(config), network, log, state.clone())
             .await
             .map_err(raft_error)?;
-        Ok(Arc::new(RaftJournal {
+        let node = Arc::new(RaftJournal {
             id,
             ask,
             dir: dir.to_path_buf(),
@@ -345,7 +349,13 @@ impl RaftJournal {
             // openraft's leader lease: followers refuse to vote for a rival until it ends.
             lease: options.election.1,
             append_timeout: options.append_timeout,
-        }))
+        });
+        tokio::spawn(wake_returning_peers(
+            Arc::downgrade(&node),
+            node.raft.metrics(),
+            options.heartbeat,
+        ));
+        Ok(node)
     }
 
     /// This node's id.
@@ -889,6 +899,43 @@ const READ_BATCH: usize = 256;
 impl Drop for RaftJournal {
     fn drop(&mut self) {
         self.state.close();
+    }
+}
+
+/// The delays between retries to an unreachable node: doubling to 30 s, so an outage logs
+/// a few of openraft's warnings rather than several a second. [`wake_returning_peers`]
+/// ends the wait once the node answers heartbeats again.
+const BACKOFF: &str = "200ms ...30s";
+
+/// On the leader, ends the replication backoff of a node whose heartbeats were missed and
+/// are answered again, so it catches up at once instead of after the current delay. Ends
+/// with the node.
+async fn wake_returning_peers(
+    node: std::sync::Weak<RaftJournal>,
+    mut metrics: openraft::alias::WatchReceiverOf<TypeConfig, RaftMetrics<TypeConfig>>,
+    heartbeat: Duration,
+) {
+    let mut acks: BTreeMap<u64, openraft::alias::InstantOf<TypeConfig>> = BTreeMap::new();
+    while metrics.changed().await.is_ok() && node.strong_count() > 0 {
+        // A node is back when an ack follows a gap of more than two heartbeats.
+        let returned: Vec<u64> = {
+            let m = metrics.borrow_watched();
+            let latest = m.heartbeat.iter().flat_map(|h| h.iter());
+            latest
+                .filter_map(|(&id, at)| {
+                    let at = at.as_ref()?.into_inner();
+                    let before = acks.insert(id, at)?;
+                    (at > before + heartbeat * 2).then_some(id)
+                })
+                .collect()
+        };
+        if returned.is_empty() {
+            continue;
+        }
+        let Some(node) = node.upgrade() else { return };
+        if node.raft.trigger().reset_backoff(returned).await.is_err() {
+            return;
+        }
     }
 }
 
