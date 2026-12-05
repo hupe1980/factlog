@@ -12,7 +12,7 @@ Three nodes survive one failure, five survive two. Consensus comes from
 
 ```toml
 [dependencies]
-factlog = { version = "0.2", features = ["raft"] }
+factlog = { version = "0.3", features = ["raft"] }
 ```
 
 ```rust
@@ -25,7 +25,28 @@ let head = node.append(Fact::json("seats.granted", &granted)?.owe("mailer")).awa
 ```
 
 On a follower, `append` fails with `Error::NotLeader { leader: Some(2) }`: send it to
-node 2. `node.is_leader()` and `node.wait_for_leader(timeout)` help route.
+node 2. `node.leader()`, `node.is_leader()` and `node.wait_for_leader(timeout)` help route.
+
+## Apply the records
+
+Every node applies the same records. Keep your own state by following them: first the
+records the node has, then each new one as it commits.
+
+```rust
+use futures_util::StreamExt;
+
+let mut records = std::pin::pin!(node.follow(last_applied));
+while let Some(record) = records.next().await {
+    let record = record?;
+    state.apply(&record);
+    last_applied = record.seq();
+}
+```
+
+`node.records_after(seq)` reads what is there without waiting. After a restart, a node
+holds what it had committed at once. `node.catch_up(timeout).await?` waits until it also
+holds what the group committed since, so you can tell "nothing journaled" from "not
+caught up yet".
 
 ## Bring your own transport
 
@@ -67,14 +88,40 @@ rejected on every node alike with `Error::Rejected`.
 
 ## Failures
 
-- **Leader dies or is cut off.** The others elect a new leader. A leader that loses its
-  lease (twice the longest election timeout without a quorum) fails its pending appends
-  with `Error::TimedOut` at once: the outcome is unknown, like a lost write, so check or
-  retry with facts your fold recognizes twice.
-- **Node restarts.** It cuts its journal back to its last snapshot and re-applies the
-  committed log; no record is lost or written twice.
+- **Leader dies or is cut off.** The others elect a new leader. A leader that no quorum
+  has acknowledged within openraft's lease (the longest election timeout) stops leading:
+  `is_leader()` turns false **before** the followers may elect a rival, and its pending
+  appends fail with `Error::TimedOut`. The outcome is unknown, like a lost write, so check
+  or retry with facts your fold recognizes twice.
+- **Node restarts.** It cuts its journal back to its last snapshot and re-applies its
+  committed log before it rejoins; no record is lost or written twice.
 - **Node fell behind.** It installs a snapshot from the leader, but only if the bytes
   verify and extend its own journal: committed history never changes.
+
+## Leadership and fencing
+
+`is_leader()` relies on the followers' lease, which holds while clocks tick at the same
+rate and no follower restarts within one election timeout (openraft does not persist
+the lease). If a stale leader would do real harm, fence it: pass `status().term`
+along with the side effect, and have the receiver refuse anything below the highest term
+it has seen.
+
+## Health
+
+```rust
+let status = node.status();   // role, term, leader, voters, head, applied, committed
+if status.spare() == Some(0) {
+    alarm("one more failure stops writes");
+}
+for (id, peer) in &status.peers {   // on the leader: reachable, lag, last_ack
+    gauge("raft_lag", *id, peer.lag);
+}
+```
+
+## Logs
+
+openraft logs every vote at `INFO` under the target `openraft`. Filter it, for example
+with `RUST_LOG=info,openraft=warn`.
 
 ## Measured
 

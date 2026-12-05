@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.0 (2026-12-05)
+
+### Fixed
+
+- Raft: `is_leader()` uses openraft's leader lease (the longest election timeout), which
+  the followers honour before they vote. It used twice that, so a cut-off leader could
+  believe it led while a rival already did.
+- Raft: a restarted node re-applies its committed log when it opens, instead of after the
+  next election.
+- Raft: an append refused while this node was still a candidate is sent again once it wins
+  the election, instead of failing with `NotLeader { leader: None }`.
+- Raft: a snapshot install that fails to write keeps the node's journal open.
+
+### Added
+
+- `RaftJournal::follow(seq)`: a stream of every record the node applies after `seq`, then
+  each new one as it commits. `records_after(seq)` reads without waiting.
+- `RaftJournal::catch_up(timeout)`: waits until the node holds what the group committed.
+- `RaftJournal::status()`: role, term, leader, voters, head, progress; on the leader, every
+  voter's reachability, lag and last acknowledgement, and `spare()`.
+
+### Changed (breaking)
+
+- `RaftJournal::is_leader` and `leader` are synchronous; `head` returns `Head`.
+
 ## 0.2.1 (2026-12-05)
 
 ### Added

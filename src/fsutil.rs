@@ -49,20 +49,32 @@ fn temp_path(dir: &Path) -> io::Result<PathBuf> {
 /// Writes `parts` to `dir/name` through a synced temporary file and a rename, then syncs
 /// `dir`. The temporary file never outlives the call.
 pub(crate) fn write_atomic(dir: &Path, name: &str, parts: &[&[u8]]) -> io::Result<()> {
+    replace(dir, name, parts, true)
+}
+
+/// Like [`write_atomic`], without syncing: for hints a crash may lose or leave stale.
+#[cfg(feature = "raft")]
+pub(crate) fn write_replace(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+    replace(dir, name, &[data], false)
+}
+
+fn replace(dir: &Path, name: &str, parts: &[&[u8]], durable: bool) -> io::Result<()> {
     let temp = temp_path(dir)?;
     let result = (|| {
         let mut file = private().write(true).create_new(true).open(&temp)?;
         for part in parts {
             file.write_all(part)?;
         }
-        file.sync_all()?;
+        if durable {
+            file.sync_all()?;
+        }
         fs::rename(&temp, dir.join(name))
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }
     result?;
-    sync_dir(dir)
+    if durable { sync_dir(dir) } else { Ok(()) }
 }
 
 /// Removes temporary files a crash left in `dir`; they may hold bytes an erase removed.

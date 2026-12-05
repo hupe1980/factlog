@@ -10,6 +10,9 @@
 //! you hand what arrives to [`RaftJournal::handle`]. [`LocalNetwork`] connects nodes in one
 //! process.
 //!
+//! Apply the records to your own state with [`RaftJournal::follow`], wait out a restart
+//! with [`RaftJournal::catch_up`], and watch the group with [`RaftJournal::status`].
+//!
 //! ```
 //! # #[tokio::main(flavor = "multi_thread")]
 //! # async fn main() -> Result<(), factlog::Error> {
@@ -37,26 +40,32 @@
 //! [openraft]: https://docs.rs/openraft
 
 mod local;
+mod status;
 mod store;
 mod wire;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fmt,
     path::{Path, PathBuf},
     pin::pin,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use openraft::{Config, Raft, SnapshotPolicy, impls::BasicNode};
+use futures_util::Stream;
+use openraft::{
+    Config, Raft, RaftMetrics, ReadPolicy, ServerState, SnapshotPolicy, alias::InstantOf,
+    async_runtime::watch::WatchReceiver as _, impls::BasicNode,
+};
 use serde::{Deserialize, Serialize};
 
 pub use local::{LocalNetwork, LocalTransport};
+pub use status::{Peer, Role, Status};
 pub use wire::{MAX_MESSAGE_BYTES, Transport};
 
-use crate::{Error, Fact, Head, Outcome, Owed, PublicKey, SigningKey, ledger};
+use crate::{Error, Fact, Head, Outcome, Owed, PublicKey, Record, SigningKey, ledger};
 use store::{LogStore, StateMachine};
 use wire::{Network, Request, Response};
 
@@ -304,8 +313,8 @@ impl RaftJournal {
             raft,
             state,
             clock: options.clock,
-            // A cut-off leader never hears from a quorum again; a loaded one is merely late.
-            lease: options.election.1 * 2,
+            // openraft's leader lease: followers refuse to vote for a rival until it ends.
+            lease: options.election.1,
             append_timeout: options.append_timeout,
         }))
     }
@@ -340,8 +349,21 @@ impl RaftJournal {
     }
 
     /// The current leader, if this node knows one.
-    pub async fn leader(&self) -> Option<u64> {
-        self.raft.current_leader().await
+    #[must_use]
+    pub fn leader(&self) -> Option<u64> {
+        self.metrics(|m| m.current_leader)
+    }
+
+    /// This node's view of its group: role, term, progress and, on the leader, which voters
+    /// it reaches. Alarm on `status().spare() == Some(0)`: one more failure stops writes.
+    #[must_use]
+    pub fn status(&self) -> Status {
+        let head = self.head();
+        self.metrics(|m| Status::from_metrics(m, head, self.lease, Instant::now()))
+    }
+
+    fn metrics<T>(&self, f: impl FnOnce(&RaftMetrics<TypeConfig>) -> T) -> T {
+        f(&self.raft.metrics().borrow_watched())
     }
 
     /// Waits until this node knows a leader, and returns it.
@@ -361,7 +383,7 @@ impl RaftJournal {
                 .map_err(raft_error)?;
             match metrics.current_leader {
                 // A leader counts once a quorum acknowledged it, as openraft defines it.
-                Some(leader) if leader != self.id || self.is_leader().await => return Ok(leader),
+                Some(leader) if leader != self.id || self.is_leader() => return Ok(leader),
                 _ if left.is_zero() => {
                     return Err(Error::Raft(format!("no leader within {timeout:?}")));
                 }
@@ -370,24 +392,13 @@ impl RaftJournal {
         }
     }
 
-    /// Whether this node leads its group now: a quorum acknowledged it within the lease
-    /// (twice the longest election timeout). A leader cut off from its group stops being one
-    /// here, and its pending appends fail with [`Error::TimedOut`] instead of hanging.
-    pub async fn is_leader(&self) -> bool {
-        let lease = self.lease;
-        self.raft
-            .wait(Some(Duration::ZERO))
-            .metrics(
-                |m| {
-                    m.state == openraft::ServerState::Leader
-                        && m.last_quorum_acked.as_ref().is_some_and(|acked| {
-                            openraft::Instant::elapsed(&(*acked).into_inner()) < lease
-                        })
-                },
-                "leading",
-            )
-            .await
-            .is_ok()
+    /// Whether this node leads its group now: a quorum acknowledged it within openraft's
+    /// leader lease (the longest election timeout). The followers refuse to elect a rival
+    /// for as long, so a leader cut off from its group stops leading here first, and its
+    /// pending appends fail with [`Error::TimedOut`] instead of hanging.
+    #[must_use]
+    pub fn is_leader(&self) -> bool {
+        self.status().leading
     }
 
     /// Appends one fact. It returns once a majority committed it and this node applied it.
@@ -422,44 +433,62 @@ impl RaftJournal {
             time_ms: u64::try_from(now.as_millis()).map_err(|_| Error::Clock)?,
             facts: facts.iter().map(WireFact::from_fact).collect(),
         };
+        let mut retried = false;
+        loop {
+            let written = self.write(batch.clone()).await?;
+            let forward = match written {
+                Ok(Applied::Head(head)) => return Ok(head),
+                Ok(Applied::Rejected(why)) => return Err(Error::Rejected(why)),
+                Ok(Applied::Nothing) => return Ok(self.head()),
+                Err(e) => {
+                    e.forward_to_leader()
+                        .ok_or_else(|| raft_error(&e))?
+                        .leader_id
+                }
+            };
+            // Refused, so never written: wait out an election for a leader to point at.
+            let leader = match forward {
+                Some(leader) => Some(leader),
+                None => self.wait_for_leader(self.lease * 2).await.ok(),
+            };
+            // This node won the election meanwhile: send the batch again, once.
+            if leader == Some(self.id) && !retried {
+                retried = true;
+                continue;
+            }
+            return Err(Error::NotLeader {
+                leader: leader.filter(|&l| l != self.id),
+            });
+        }
+    }
+
+    async fn write(
+        &self,
+        batch: Batch,
+    ) -> Result<
+        Result<
+            Applied,
+            openraft::error::RaftError<TypeConfig, openraft::error::ClientWriteError<TypeConfig>>,
+        >,
+        Error,
+    > {
         // A leader that loses its lease (cut off from its group) cannot commit: fail at once
         // instead of waiting out the timeout, so the caller can turn to the new leader.
-        let leading = self.is_leader().await;
+        let leading = self.is_leader();
         let write = tokio::time::timeout(self.append_timeout, self.raft.client_write(batch));
         let lease_lost = async {
             loop {
                 tokio::time::sleep(self.lease / 2).await;
-                if leading && !self.is_leader().await {
+                if leading && !self.is_leader() {
                     return;
                 }
             }
         };
-        let written = match futures_util::future::select(pin!(write), pin!(lease_lost)).await {
-            futures_util::future::Either::Left((written, _)) => {
-                written.map_err(|_| Error::TimedOut)?
+        match futures_util::future::select(pin!(write), pin!(lease_lost)).await {
+            futures_util::future::Either::Left((Ok(written), _)) => {
+                Ok(written.map(|response| response.data))
             }
-            futures_util::future::Either::Right(((), _)) => return Err(Error::TimedOut),
-        };
-        match written {
-            Ok(response) => match response.data {
-                Applied::Head(head) => Ok(head),
-                Applied::Rejected(why) => Err(Error::Rejected(why)),
-                Applied::Nothing => self.head(),
-            },
-            Err(e) => match e.forward_to_leader() {
-                // Refused, so never written: wait a lease for a leader to point at.
-                Some(forward) => Err(Error::NotLeader {
-                    leader: match forward.leader_id {
-                        Some(leader) => Some(leader),
-                        None => self
-                            .wait_for_leader(self.lease)
-                            .await
-                            .ok()
-                            .filter(|&l| l != self.id),
-                    },
-                }),
-                None => Err(raft_error(e)),
-            },
+            _ => Err(Error::TimedOut),
         }
     }
 
@@ -473,12 +502,145 @@ impl RaftJournal {
     }
 
     /// This node's head: what it has applied.
+    #[must_use]
+    pub fn head(&self) -> Head {
+        self.state.head()
+    }
+
+    /// The records this node applied after `seq`, read in batches so that applying never
+    /// waits long. To read new records as they commit, use [`follow`](Self::follow).
     ///
     /// # Errors
     ///
-    /// [`Error::Raft`] while a snapshot replaces the journal.
-    pub fn head(&self) -> Result<Head, Error> {
-        self.state.with_journal(crate::Journal::head)
+    /// [`Error::OutOfRange`] when `seq` is beyond this node's head, [`Error::Io`],
+    /// [`Error::Broken`].
+    pub fn records_after(&self, seq: u64) -> Result<Vec<Record>, Error> {
+        let mut records: Vec<Record> = Vec::new();
+        loop {
+            let after = records.last().map_or(seq, Record::seq);
+            let batch = self.state.records_after(after, READ_BATCH)?;
+            let done = batch.len() < READ_BATCH;
+            records.extend(batch);
+            if done {
+                return Ok(records);
+            }
+        }
+    }
+
+    /// Every record this node applies after `seq`, in order and once: first those it has,
+    /// then each new one as it commits. Apply them to your own state and remember the last
+    /// sequence; after a restart, follow from there.
+    ///
+    /// The stream waits while `seq` is beyond this node's head, and ends after
+    /// [`shutdown`](Self::shutdown) once it has yielded everything, or after an error.
+    ///
+    /// ```no_run
+    /// # async fn demo(node: &factlog::raft::RaftJournal) -> Result<(), factlog::Error> {
+    /// use futures_util::StreamExt;
+    ///
+    /// let mut records = std::pin::pin!(node.follow(0));
+    /// while let Some(record) = records.next().await {
+    ///     let record = record?;
+    ///     println!("{} {}", record.seq(), record.kind());
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn follow(&self, seq: u64) -> impl Stream<Item = Result<Record, Error>> + Send + 'static {
+        struct Follow {
+            state: StateMachine,
+            tip: tokio::sync::watch::Receiver<store::Tip>,
+            after: u64,
+            ready: VecDeque<Record>,
+            done: bool,
+        }
+        let follow = Follow {
+            tip: self.state.tip(),
+            state: self.state.clone(),
+            after: seq,
+            ready: VecDeque::new(),
+            done: false,
+        };
+        futures_util::stream::unfold(follow, |mut f| async move {
+            loop {
+                if f.done {
+                    return None;
+                }
+                if let Some(record) = f.ready.pop_front() {
+                    f.after = record.seq();
+                    return Some((Ok(record), f));
+                }
+                // Mark the tip seen before reading: a record applied meanwhile wakes us.
+                let tip = *f.tip.borrow_and_update();
+                if f.after < tip.head.seq {
+                    match f.state.records_after(f.after, READ_BATCH) {
+                        Ok(batch) if !batch.is_empty() => {
+                            f.ready.extend(batch);
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            f.done = true;
+                            return Some((Err(e), f));
+                        }
+                    }
+                }
+                if tip.closed || f.tip.changed().await.is_err() {
+                    return None;
+                }
+            }
+        })
+    }
+
+    /// Waits until this node has applied what its group committed, and returns its head.
+    /// On the leader it confirms its leadership with a quorum first. Elsewhere it waits to
+    /// hear from a leader after this call began, then applies what that leader had
+    /// committed. Use it after a restart to tell "nothing journaled" from "not caught up".
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TimedOut`] when no leader is reached within `timeout`, [`Error::Raft`]
+    /// when the node stopped.
+    pub async fn catch_up(&self, timeout: Duration) -> Result<Head, Error> {
+        tokio::time::timeout(timeout, self.caught_up())
+            .await
+            .map_err(|_| Error::TimedOut)?
+    }
+
+    async fn caught_up(&self) -> Result<Head, Error> {
+        let start = <InstantOf<TypeConfig> as openraft::Instant>::now();
+        let mut metrics = self.raft.metrics();
+        let mut target = None;
+        loop {
+            let leading = {
+                let m = metrics.borrow_watched();
+                if target.is_none()
+                    && m.last_leader_contact
+                        .is_some_and(|t| t.into_inner() >= start)
+                {
+                    target = Some(m.cluster_committed.map(|id| id.index));
+                }
+                if let Some(target) = target
+                    && m.last_applied.map(|id| id.index) >= target
+                {
+                    return Ok(self.head());
+                }
+                m.state == ServerState::Leader
+            };
+            if leading {
+                if self
+                    .raft
+                    .ensure_linearizable(ReadPolicy::ReadIndex)
+                    .await
+                    .is_ok()
+                {
+                    return Ok(self.head());
+                }
+                // Deposed meanwhile: wait for the next leader.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                continue;
+            }
+            metrics.changed().await.map_err(raft_error)?;
+        }
     }
 
     /// Settles owed deliveries, replicated like an append.
@@ -543,6 +705,7 @@ impl RaftJournal {
     ///
     /// [`Error::Raft`] when the node's tasks did not stop cleanly.
     pub async fn shutdown(&self) -> Result<(), Error> {
+        self.state.close();
         self.raft.shutdown().await.map_err(raft_error)
     }
 }
@@ -551,6 +714,15 @@ impl crate::Journal {
     /// The outcome facts that settle `items` (see [`ledger::Ledger::settlements`]).
     pub(crate) fn settlements(&self, items: Vec<(Owed, Outcome)>) -> Result<Vec<Fact>, Error> {
         self.ledger_ref().settlements(items)
+    }
+}
+
+/// Records read under the journal lock at a time.
+const READ_BATCH: usize = 256;
+
+impl Drop for RaftJournal {
+    fn drop(&mut self) {
+        self.state.close();
     }
 }
 

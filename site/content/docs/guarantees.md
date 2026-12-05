@@ -24,6 +24,7 @@ Every guarantee below has a test that fails without it. The tests are in the
 | An owed delivery is never lost, and never owed after it was settled | outcomes are records, replayed strictly | delivery tests and simulated takeovers |
 | Object store: one writer, no fork, no lost acknowledged record | create-only segments; takeover deposes the old writer; unknown outcomes are read back | 10 000 seeded runs with lost, unacknowledged and stalled writes, crashes and merging; a drill on MinIO and SeaweedFS |
 | Raft: a dead leader is replaced, nothing acknowledged is lost | openraft replicates; each node applies entries deterministically | openraft's storage conformance suite; a drill that kills the leader under load |
+| Raft: a cut-off leader stops leading before a rival leads | `is_leader` uses openraft's leader lease, which followers honour before they vote | 20 partitions in a row, polled every millisecond |
 | No input panics; no line is read past 16 MiB | bounded reads; no `unsafe`; no `unwrap` on input | arbitrary-bytes property tests |
 
 ## What factlog does not protect

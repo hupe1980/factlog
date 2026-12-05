@@ -70,7 +70,7 @@ impl Group {
     async fn leader(&self) -> &Arc<RaftJournal> {
         for _ in 0..400 {
             for node in self.nodes.iter().flatten() {
-                if node.is_leader().await {
+                if node.is_leader() {
                     return node;
                 }
             }
@@ -93,12 +93,7 @@ impl Group {
     /// Waits until every running node has applied the same head, and returns the journals.
     async fn converged(&self) -> Vec<Vec<u8>> {
         for _ in 0..400 {
-            let heads: Vec<_> = self
-                .nodes
-                .iter()
-                .flatten()
-                .map(|n| n.head().unwrap())
-                .collect();
+            let heads: Vec<_> = self.nodes.iter().flatten().map(|n| n.head()).collect();
             if heads.windows(2).all(|w| w[0] == w[1]) {
                 return self
                     .nodes
@@ -343,4 +338,255 @@ async fn without_a_quorum_nothing_is_acknowledged_and_a_new_leader_settles() {
     assert_eq!(new.owed().unwrap(), owed);
     new.settle(&owed[0], Outcome::Delivered).await.unwrap();
     assert_eq!(new.owed().unwrap(), []);
+}
+
+// --- 009: an operable Raft journal -------------------------------------------------------
+
+/// Polls every node until a leader other than `old` leads; returns (when `old` stopped
+/// leading, when the rival started), measured on one clock.
+async fn handover(group: &Group, old: &RaftJournal) -> (std::time::Instant, std::time::Instant) {
+    let mut stopped = None;
+    for _ in 0..20_000 {
+        let now = std::time::Instant::now();
+        if stopped.is_none() && !old.is_leader() {
+            stopped = Some(now);
+        }
+        let rival = group
+            .nodes
+            .iter()
+            .flatten()
+            .any(|n| n.id() != old.id() && n.is_leader());
+        if rival {
+            let stopped = stopped.expect("the old leader still leads while a rival leads");
+            return (stopped, now);
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("no rival was elected");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_off_leader_stops_leading_before_a_rival_leads() {
+    let group = Group::start(fast()).await;
+    for round in 0..20 {
+        let old = group.leader().await.clone();
+        let term = old.status().term;
+        group.network.isolate(old.id());
+        let (stopped, rival) = handover(&group, &old).await;
+        assert!(stopped <= rival, "round {round}");
+        let new = group.leader().await;
+        assert!(
+            new.status().term > term,
+            "round {round}: the term fences the old leader"
+        );
+        group.network.heal(old.id());
+        group.append(Fact::new("k", b"round".to_vec())).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_healthy_leader_keeps_leading() {
+    let group = Group::start(fast()).await;
+    let leader = group.leader().await;
+    for _ in 0..300 {
+        assert!(leader.is_leader());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn collect(
+    records: &mut (impl futures_util::Stream<Item = Result<factlog::Record, Error>> + Unpin),
+    n: usize,
+) -> Vec<u64> {
+    use futures_util::StreamExt;
+    let mut seqs = Vec::new();
+    while seqs.len() < n {
+        let record = tokio::time::timeout(WAIT, records.next())
+            .await
+            .expect("a record within the wait")
+            .expect("the stream goes on")
+            .unwrap();
+        seqs.push(record.seq());
+    }
+    seqs
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn following_yields_every_record_once_in_order() {
+    let group = Group::start(fast().snapshot_every(3)).await;
+    let leader = group.leader().await.clone();
+    let follower = group
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.id() != leader.id())
+        .unwrap();
+    let mut records = Box::pin(follower.follow(0));
+
+    leader
+        .append_all((0..3).map(|i| Fact::new("k", vec![i]).owe("mailer")))
+        .await
+        .unwrap();
+    // Two settlements race: one is rejected at apply and writes nothing.
+    let owed = leader.owed().unwrap();
+    let _ = tokio::join!(
+        leader.settle(&owed[0], Outcome::Delivered),
+        leader.settle(&owed[0], Outcome::Delivered)
+    );
+    // A lagging follower installs a snapshot while followed.
+    group.network.isolate(follower.id());
+    for i in 0..10 {
+        group.append(Fact::new("k", vec![i])).await;
+    }
+    group.network.heal(follower.id());
+    let head = group.leader().await.head();
+    let seqs = collect(&mut records, usize::try_from(head.seq).unwrap()).await;
+    assert_eq!(seqs, (1..=head.seq).collect::<Vec<_>>());
+
+    // Following from the middle, and reading what is there.
+    let mut later = Box::pin(follower.follow(head.seq - 2));
+    assert_eq!(collect(&mut later, 2).await, [head.seq - 1, head.seq]);
+    assert_eq!(follower.records_after(head.seq - 2).unwrap().len(), 2);
+    assert!(matches!(
+        follower.records_after(head.seq + 1),
+        Err(Error::OutOfRange { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_follow_does_not_hold_the_journal() {
+    let group = Group::start(fast()).await;
+    let leader = group.leader().await.clone();
+    let mut records = Box::pin(leader.follow(0));
+    group.append(Fact::new("k", b"first".to_vec())).await;
+    collect(&mut records, 1).await;
+    // The caller stops reading; appends still commit and apply on this node.
+    for _ in 0..3 {
+        leader
+            .append_all((0..300u16).map(|i| Fact::new("k", i.to_be_bytes().to_vec())))
+            .await
+            .unwrap();
+    }
+    assert_eq!(leader.head().seq, 901);
+    assert_eq!(collect(&mut records, 900).await.last(), Some(&901));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follow_ends_when_the_node_stops() {
+    use futures_util::StreamExt;
+    let mut group = Group::start(fast()).await;
+    group.append(Fact::new("k", b"x".to_vec())).await;
+    group.converged().await;
+    let mut records = Box::pin(group.node(3).follow(1));
+    group.stop(3).await;
+    let end = tokio::time::timeout(WAIT, records.next()).await.unwrap();
+    assert!(end.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_node_opens_with_its_head_and_catches_up() {
+    for snapshot_every in [1_000, 2] {
+        let mut group = Group::start(fast().snapshot_every(snapshot_every)).await;
+        for i in 0..5 {
+            group.append(Fact::new("k", vec![i])).await;
+        }
+        group.converged().await;
+        let before = group.node(2).head();
+        for id in 1..=3 {
+            group.stop(id).await;
+        }
+
+        // Alone, it restores what it had committed, but cannot claim to be caught up.
+        group.restart(2).await;
+        let node = group.node(2).clone();
+        assert_eq!(node.head(), before, "snapshot_every {snapshot_every}");
+        assert!(matches!(
+            node.catch_up(Duration::from_millis(500)).await,
+            Err(Error::TimedOut)
+        ));
+
+        group.restart(1).await;
+        group.restart(3).await;
+        group.append(Fact::new("k", b"after".to_vec())).await;
+        let head = group.leader().await.head();
+        for id in 1..=3 {
+            assert_eq!(group.node(id).catch_up(WAIT).await.unwrap(), head);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bad_committed_marker_is_ignored() {
+    let mut group = Group::start(fast()).await;
+    for i in 0..3 {
+        group.append(Fact::new("k", vec![i])).await;
+    }
+    group.converged().await;
+    let marker = group
+        .dir
+        .path()
+        .join("3")
+        .join("raft")
+        .join("committed.json");
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+    let mut beyond = stored.clone();
+    beyond["index"] = serde_json::json!(9_999);
+
+    for bad in [b"{not json".to_vec(), serde_json::to_vec(&beyond).unwrap()] {
+        group.stop(3).await;
+        std::fs::write(&marker, &bad).unwrap();
+        group.restart(3).await;
+        let node = group.node(3).clone();
+        assert!(node.head().seq <= 3, "nothing applied beyond the log");
+        group.append(Fact::new("k", b"more".to_vec())).await;
+        let head = group.leader().await.head();
+        assert_eq!(node.catch_up(WAIT).await.unwrap(), head);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leader_reports_a_lost_spare() {
+    use factlog::raft::Role;
+    let group = Group::start(fast()).await;
+    group.append(Fact::new("k", b"x".to_vec())).await;
+    let leader = group.leader().await.clone();
+    let follower = group
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.id() != leader.id())
+        .unwrap();
+
+    let status = leader.status();
+    assert_eq!((status.role, status.spare()), (Role::Leader, Some(1)));
+    assert_eq!(status.voters.len(), 3);
+    assert!(
+        status
+            .peers
+            .values()
+            .all(|p| p.reachable && p.last_ack.is_some())
+    );
+    let status = follower.status();
+    assert_eq!((status.role, status.spare()), (Role::Follower, None));
+    assert_eq!(status.leader, Some(leader.id()));
+    assert!(status.peers.is_empty());
+
+    group.network.isolate(follower.id());
+    let cut = std::time::Instant::now();
+    while leader.status().spare() != Some(0) {
+        assert!(
+            cut.elapsed() < Duration::from_secs(2),
+            "spare still reported"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Within one (longest) election timeout, plus polling.
+    assert!(
+        cut.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        cut.elapsed()
+    );
+    assert!(!leader.status().peers[&follower.id()].reachable);
+    assert!(leader.is_leader(), "still a quorum");
 }

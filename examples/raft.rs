@@ -1,4 +1,5 @@
 //! Three nodes of a replicated journal in one process: append, kill the leader, carry on.
+//! A follower applies the records as they commit; the new leader reports the lost spare.
 //!
 //! `cargo run --features raft --example raft`
 //!
@@ -14,6 +15,7 @@ use factlog::{
     Fact, Journal,
     raft::{LocalNetwork, RaftJournal},
 };
+use futures_util::StreamExt;
 
 #[tokio::main]
 async fn main() -> Result<(), factlog::Error> {
@@ -30,6 +32,21 @@ async fn main() -> Result<(), factlog::Error> {
         .await?;
 
     let leader = nodes[0].wait_for_leader(Duration::from_secs(10)).await?;
+
+    // Node 3 (or 2) applies every record as it commits.
+    let follower = if leader == 3 { 2 } else { 3 };
+    let records = nodes[usize::try_from(follower - 1).unwrap_or(0)].follow(0);
+    tokio::spawn(async move {
+        let mut records = std::pin::pin!(records);
+        while let Some(Ok(record)) = records.next().await {
+            println!(
+                "  node {follower} applies {} {}",
+                record.seq(),
+                record.kind()
+            );
+        }
+    });
+
     let head = nodes[usize::try_from(leader - 1).unwrap_or(0)]
         .append(Fact::new("seats.granted", b"3 seats for u-17".to_vec()).owe("mailer"))
         .await?;
@@ -55,6 +72,12 @@ async fn main() -> Result<(), factlog::Error> {
     println!(
         "node {next} took over in {} ms and settled what node {leader} owed",
         killed.elapsed().as_millis()
+    );
+    let status = node.status();
+    println!(
+        "term {}, spare voters: {:?} (node {leader} is unreachable)",
+        status.term,
+        status.spare()
     );
 
     for node in &nodes {

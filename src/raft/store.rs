@@ -27,13 +27,14 @@ use openraft::{
 use serde::{Deserialize, Serialize};
 
 use super::{Applied, Batch, TypeConfig};
-use crate::{Error, Head, Journal, PublicKey, SigningKey, Verifier, fsutil, record::Fact};
+use crate::{Error, Head, Journal, PublicKey, Record, SigningKey, Verifier, fsutil, record::Fact};
 
 const JOURNAL: &str = "journal.jsonl";
 const LOG: &str = "log.jsonl";
 const VOTE: &str = "vote.json";
 const PURGED: &str = "purged.json";
 const SNAPSHOT: &str = "snapshot.json";
+const COMMITTED: &str = "committed.json";
 
 type Entry = EntryOf<TypeConfig>;
 type LogId = LogIdOf<TypeConfig>;
@@ -170,6 +171,29 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         self.clone()
     }
 
+    // A hint, not fsynced: a lost or stale marker only means learning the commit from the
+    // leader again; it names entries the log already holds durably.
+    async fn save_committed(&mut self, committed: Option<LogId>) -> Result<(), io::Error> {
+        let inner = self.lock()?;
+        let data = serde_json::to_vec(&committed).map_err(invalid)?;
+        fsutil::write_replace(&inner.dir, COMMITTED, &data)
+    }
+
+    // An unreadable marker, or one naming an entry this log does not hold, is ignored.
+    async fn read_committed(&mut self) -> Result<Option<LogId>, io::Error> {
+        let inner = self.lock()?;
+        let Ok(Some(Some(committed))) = read_json::<Option<LogId>>(&inner.dir.join(COMMITTED))
+        else {
+            return Ok(None);
+        };
+        let held = inner
+            .entries
+            .get(&committed.index())
+            .is_some_and(|(_, entry)| entry.log_id() == committed)
+            || inner.purged.as_ref() == Some(&committed);
+        Ok(held.then_some(committed))
+    }
+
     async fn save_vote(&mut self, vote: &VoteOf<TypeConfig>) -> Result<(), io::Error> {
         let mut inner = self.lock()?;
         write_json(&inner.dir, VOTE, vote)?;
@@ -266,6 +290,14 @@ struct SnapshotRecord {
 #[derive(Clone)]
 pub(crate) struct StateMachine {
     inner: Arc<Mutex<SmInner>>,
+    tip: Arc<tokio::sync::watch::Sender<Tip>>,
+}
+
+/// What a follower of the journal waits on: the head, and whether the node stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tip {
+    pub(crate) head: Head,
+    pub(crate) closed: bool,
 }
 
 struct SmInner {
@@ -326,7 +358,12 @@ impl StateMachine {
                 reason: crate::Reason::Changed,
             });
         }
+        let tip = Tip {
+            head: journal.head(),
+            closed: false,
+        };
         Ok(StateMachine {
+            tip: Arc::new(tokio::sync::watch::Sender::new(tip)),
             inner: Arc::new(Mutex::new(SmInner {
                 journal_dir: journal_dir.to_path_buf(),
                 raft_dir: raft_dir.to_path_buf(),
@@ -347,6 +384,34 @@ impl StateMachine {
         self.inner
             .lock()
             .map_err(|_| io::Error::other("the state machine lock is poisoned"))
+    }
+
+    /// The journal head, and whether the node stopped; watch it to wait for new records.
+    pub(crate) fn tip(&self) -> tokio::sync::watch::Receiver<Tip> {
+        self.tip.subscribe()
+    }
+
+    /// The journal head.
+    pub(crate) fn head(&self) -> Head {
+        self.tip.borrow().head
+    }
+
+    /// Marks the node stopped: followers end once they have read everything.
+    pub(crate) fn close(&self) {
+        self.tip.send_modify(|tip| tip.closed = true);
+    }
+
+    fn publish(&self, head: Head) {
+        self.tip.send_if_modified(|tip| {
+            let changed = tip.head != head;
+            tip.head = head;
+            changed
+        });
+    }
+
+    /// Up to `max` records after `seq`; the lock is held only for this batch.
+    pub(crate) fn records_after(&self, seq: u64, max: usize) -> Result<Vec<Record>, Error> {
+        self.with_journal(|journal| journal.records_after(seq)?.take(max).collect())?
     }
 
     /// Runs `f` on the node's journal.
@@ -504,6 +569,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     }
                 }
             };
+            if let Applied::Head(head) = &response {
+                self.publish(*head);
+            }
             if let Some(responder) = responder {
                 responder.send(response);
             }
@@ -548,9 +616,11 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         }
         inner.journal = None;
         let dir = inner.journal_dir.clone();
-        fsutil::write_atomic(&dir, JOURNAL, &[&data])?;
+        let written = fsutil::write_atomic(&dir, JOURNAL, &[&data]);
+        // The write is atomic: on failure the old journal is still there, so reopen it.
         let journal = open_journal(&dir, inner.key.as_ref(), &inner.trust).map_err(invalid)?;
         inner.journal = Some(journal);
+        written?;
         inner.applied = meta.last_log_id;
         inner.membership = meta.last_membership.clone();
         let record = SnapshotRecord {
@@ -561,6 +631,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         };
         write_json(&inner.raft_dir, SNAPSHOT, &record)?;
         inner.snapshot = Some(record);
+        drop(inner);
+        self.publish(verified.head);
         Ok(())
     }
 

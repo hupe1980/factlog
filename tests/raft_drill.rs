@@ -25,13 +25,8 @@ fn running(nodes: &Nodes) -> Vec<Arc<RaftJournal>> {
     nodes.lock().unwrap().iter().flatten().cloned().collect()
 }
 
-async fn leader(nodes: &Nodes) -> Option<Arc<RaftJournal>> {
-    for node in running(nodes) {
-        if node.is_leader().await {
-            return Some(node);
-        }
-    }
-    None
+fn leader(nodes: &Nodes) -> Option<Arc<RaftJournal>> {
+    running(nodes).into_iter().find(|node| node.is_leader())
 }
 
 /// The writer: batches of 10 to whoever leads, as a service with a leader lookup would.
@@ -45,7 +40,7 @@ async fn write_under_load(
     let mut batch = 0u64;
     let mut last_ack = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        let Some(node) = leader(&nodes).await else {
+        let Some(node) = leader(&nodes) else {
             tokio::time::sleep(Duration::from_millis(5)).await;
             continue;
         };
@@ -72,7 +67,7 @@ async fn write_under_load(
 async fn check_survivors(survivors: &[Arc<RaftJournal>], acknowledged: &[String]) -> Journal {
     let mut journals = Vec::new();
     for _ in 0..400 {
-        let heads: Vec<_> = survivors.iter().map(|n| n.head().unwrap()).collect();
+        let heads: Vec<_> = survivors.iter().map(|n| n.head()).collect();
         if heads.windows(2).all(|w| w[0] == w[1]) {
             journals = survivors
                 .iter()
@@ -142,7 +137,7 @@ async fn the_group_survives_its_leader() {
 
     tokio::time::sleep(LOAD).await;
     // Kill the leader: no goodbye, cut off mid-load.
-    let victim = leader(&nodes).await.expect("a leader under load");
+    let victim = leader(&nodes).expect("a leader under load");
     let victim_id = victim.id();
     network.isolate(victim_id);
     let killed_at = Instant::now();
