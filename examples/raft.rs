@@ -1,5 +1,6 @@
 //! Three nodes of a replicated journal in one process: append, kill the leader, carry on.
-//! A follower applies the records as they commit; the new leader reports the lost spare.
+//! A follower applies the records as they commit; the new leader reports the lost spare,
+//! replaces the dead node with a fresh one, and stores a snapshot of its state.
 //!
 //! `cargo run --features raft --example raft`
 //!
@@ -80,7 +81,22 @@ async fn main() -> Result<(), factlog::Error> {
         status.spare()
     );
 
-    for node in &nodes {
+    // The dead node's machine is gone: a fresh node with a new id takes its place.
+    let fresh = RaftJournal::open(4, dir.join("4"), network.transport(4)).await?;
+    network.add(&fresh);
+    let voters: Vec<(u64, String)> = (1..=3)
+        .filter(|&id| id != leader)
+        .chain([4])
+        .map(|id| (id, format!("node-{id}")))
+        .collect();
+    node.set_voters(voters, Duration::from_secs(10)).await?;
+    println!("voters now {:?}", node.status().voters);
+
+    // Each node stores its own fold, so a restart replays only what follows.
+    let at = node.snapshot(node.head().seq, b"what the service folded")?;
+    println!("node {next} stored its state at {at}");
+
+    for node in nodes.iter().chain([&fresh]) {
         node.shutdown().await?;
     }
     let journal = Journal::open_read_only(node.journal_dir())?;

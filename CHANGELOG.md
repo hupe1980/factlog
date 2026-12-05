@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 (2026-12-05)
+
+### Added
+
+- `RaftJournal::snapshot(seq, state)` and `latest_snapshot()`: store your fold on a node,
+  so a restart replays only what follows. Same files, signing and checks as the file
+  journal's snapshots.
+- `RaftJournal::set_voters(voters, timeout)`: replace a dead voter, or grow and shrink the
+  group, with one call on the leader. New nodes catch up as learners before they vote.
+- `RaftJournal::record(seq)` and `check(&head)`, as on the file journal.
+- The `raft` module docs say how to filter openraft's vote logs, and that a node whose
+  directory is lost rejoins only under a new id.
+
 ## 0.3.1 (2026-12-05)
 
 ### Fixed

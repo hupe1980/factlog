@@ -10,9 +10,8 @@ Services that must keep deciding when an instance, the network or an object stor
 Three nodes survive one failure, five survive two. Consensus comes from
 [openraft](https://docs.rs/openraft); factlog adds no protocol of its own.
 
-```toml
-[dependencies]
-factlog = { version = "0.3", features = ["raft"] }
+```sh
+cargo add factlog --features raft
 ```
 
 ```rust
@@ -43,10 +42,32 @@ while let Some(record) = records.next().await {
 }
 ```
 
-`node.records_after(seq)` reads what is there without waiting. After a restart, a node
-holds what it had committed at once. `node.catch_up(timeout).await?` waits until it also
-holds what the group committed since, so you can tell "nothing journaled" from "not
-caught up yet".
+`node.records_after(seq)` reads what is there without waiting, `node.record(seq)` one
+record, and `node.check(&head)` checks a head you published. After a restart, a node holds
+what it had committed at once. `node.catch_up(timeout).await?` waits until it also holds
+what the group committed since, so you can tell "nothing journaled" from "not caught up
+yet".
+
+## Snapshots
+
+Store your state now and then, with the sequence you folded it to, so a restart replays
+only what follows:
+
+```rust
+node.snapshot(last_applied, &state.to_bytes())?;          // every node, for itself
+
+// On start:
+let mut last_applied = 0;
+if let Some(snapshot) = node.latest_snapshot()? {
+    state = State::from_bytes(snapshot.state());
+    last_applied = snapshot.seq();
+}
+// … then follow(last_applied) as above.
+```
+
+A snapshot is the node's own, signed with the group key when the group signs. A damaged
+one, one from another journal or one no trusted key signed is skipped. Keep `SpoolRef`s in
+the state, never personal bytes: a snapshot outlives the spool's erasure.
 
 ## Bring your own transport
 
@@ -94,9 +115,9 @@ rejected on every node alike with `Error::Rejected`.
   appends fail with `Error::TimedOut` after two election timeouts without a quorum. The
   outcome is unknown, like a lost write, so check or retry with facts your fold recognizes
   twice.
-- **Node restarts.** It cuts its journal back to its last snapshot and re-applies its
+- **Node restarts.** It cuts its journal back to the last Raft snapshot and re-applies its
   committed log before it rejoins; no record is lost or written twice.
-- **Node fell behind.** It installs a snapshot from the leader, but only if the bytes
+- **Node fell behind.** It installs a Raft snapshot from the leader, but only if the bytes
   verify and extend its own journal: committed history never changes.
 
 ## Leadership and fencing
@@ -106,6 +127,26 @@ rate and no follower restarts within one election timeout (openraft does not per
 the lease). If a stale leader would do real harm, fence it: pass `status().term`
 along with the side effect, and have the receiver refuse anything below the highest term
 it has seen.
+
+## Replace a voter
+
+When a machine dies for good, name the new voters on the leader: the survivors and a
+fresh node with a **new id**.
+
+```rust
+let node4 = RaftJournal::open(4, "data/node", transport).await?;   // on the new machine
+leader.set_voters([(1, "10.0.0.1:7000"), (2, "10.0.0.2:7000"), (4, "10.0.0.4:7000")],
+                  Duration::from_secs(60)).await?;
+```
+
+The new node joins as a learner and receives the journal; then the voter set changes by
+openraft's joint consensus, and node 3 no longer counts. On a follower the call fails with
+`Error::NotLeader`. If the new node does not catch up in time it fails with
+`Error::TimedOut` and the voters stay as they were; calling again completes a change that
+timed out or ran into another.
+
+**Never restart a node whose directory was lost under its old id.** It has forgotten its
+vote and could vote twice in one term. Give it a new id and remove the old one.
 
 ## Health
 
@@ -142,5 +183,3 @@ RaftJournal::options()
     .sign_with(group_key)
     .open(id, dir, transport).await?;
 ```
-
-Membership is fixed by `initialize`: start the group with its final voters.

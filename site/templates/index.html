@@ -64,7 +64,7 @@
     <a class="card" href="{{ get_url(path='@/docs/deliveries.md') }}"><h3>Transactional outbox</h3><p>A fact and what it owes are one write. Restarts and takeovers resume every delivery.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/signing.md') }}"><h3>Signed</h3><p>Ed25519 on every append. Readers that trust the key never see records written without it; the same key signs your own messages.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/object-store.md') }}"><h3>Failover on S3</h3><p>Create-only segments decide the one writer. A takeover deposes the old one.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/raft.md') }}"><h3>Raft group</h3><p>Three nodes, byte-identical journals, a new leader in about 0.6 s.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/raft.md') }}"><h3>Raft group</h3><p>Three nodes, byte-identical journals, a new leader in about 0.6 s, a dead node replaced in one call.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/personal-data.md') }}"><h3>Erasure that holds</h3><p>Personal data lives in a spool; the chain keeps a salted reference and stays verifiable.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#snapshots"><h3>Snapshots</h3><p>Bounded start-up: load the newest valid snapshot, replay what follows.</p></a>
   </div>

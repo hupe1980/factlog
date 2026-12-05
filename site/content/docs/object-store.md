@@ -10,10 +10,9 @@ A central service whose instances can wait 10–100 ms per write, and that must 
 when the writing instance dies. The store's **conditional write** decides who may write:
 no lease, no clock, no heartbeat, no replication protocol.
 
-```toml
-[dependencies]
-factlog      = { version = "0.3", features = ["object-store"] }
-object_store = { version = "0.14", features = ["aws"] }   # or gcp, azure, fs
+```sh
+cargo add factlog --features object-store
+cargo add object_store --features aws   # or gcp, azure, fs
 ```
 
 ```rust

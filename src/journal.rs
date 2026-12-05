@@ -827,25 +827,31 @@ impl Journal {
     ///
     /// [`Error::ReadOnly`], [`Error::Io`].
     pub fn snapshot(&mut self, state: &[u8]) -> Result<Head, Error> {
+        self.snapshot_target(self.head.seq)?.write(state)
+    }
+
+    /// Where a snapshot of the state folded to `seq` goes, so it can be written without
+    /// holding the journal.
+    pub(crate) fn snapshot_target(&self, seq: u64) -> Result<SnapshotTarget, Error> {
         let Some(dir) = self.dir().filter(|_| !self.read_only) else {
             return Err(Error::ReadOnly);
         };
-        let dir = dir.join(SNAPSHOTS);
-        fsutil::create_dir_all(&dir).map_err(Error::io(&dir))?;
-        let head = self.head;
-        let data = snapshot::encode(head, state, self.key.as_ref());
-        fsutil::write_atomic(&dir, &snapshot::name(head.seq), &[&data]).map_err(Error::io(&dir))?;
-        let old: Vec<_> = snapshot_files(&dir)?
-            .into_iter()
-            .skip(KEEP_SNAPSHOTS)
-            .collect();
-        for (_, path) in &old {
-            fs::remove_file(path).map_err(Error::io(path))?;
+        if seq > self.head.seq {
+            return Err(Error::OutOfRange {
+                seq,
+                head: self.head.seq,
+            });
         }
-        if !old.is_empty() {
-            fsutil::sync_dir(&dir).map_err(Error::io(&dir))?;
-        }
-        Ok(head)
+        let digest = if seq == self.head.seq {
+            self.head.digest
+        } else {
+            self.digest_at(seq)?
+        };
+        Ok(SnapshotTarget {
+            dir: dir.join(SNAPSHOTS),
+            head: Head { seq, digest },
+            key: self.key.clone(),
+        })
     }
 
     /// The newest snapshot that belongs to this chain and is intact, if any.
@@ -917,6 +923,34 @@ fn with_path(error: Error, path: &Path) -> Error {
             source,
         },
         other => other,
+    }
+}
+
+/// A snapshot to write: its directory, its head and the key that signs it.
+pub(crate) struct SnapshotTarget {
+    dir: PathBuf,
+    head: Head,
+    key: Option<SigningKey>,
+}
+
+impl SnapshotTarget {
+    /// Writes `state` at the head and keeps the newest snapshots.
+    pub(crate) fn write(self, state: &[u8]) -> Result<Head, Error> {
+        let SnapshotTarget { dir, head, key } = self;
+        fsutil::create_dir_all(&dir).map_err(Error::io(&dir))?;
+        let data = snapshot::encode(head, state, key.as_ref());
+        fsutil::write_atomic(&dir, &snapshot::name(head.seq), &[&data]).map_err(Error::io(&dir))?;
+        let old: Vec<_> = snapshot_files(&dir)?
+            .into_iter()
+            .skip(KEEP_SNAPSHOTS)
+            .collect();
+        for (_, path) in &old {
+            fs::remove_file(path).map_err(Error::io(path))?;
+        }
+        if !old.is_empty() {
+            fsutil::sync_dir(&dir).map_err(Error::io(&dir))?;
+        }
+        Ok(head)
     }
 }
 

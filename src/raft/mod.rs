@@ -10,8 +10,10 @@
 //! you hand what arrives to [`RaftJournal::handle`]. [`LocalNetwork`] connects nodes in one
 //! process.
 //!
-//! Apply the records to your own state with [`RaftJournal::follow`], wait out a restart
-//! with [`RaftJournal::catch_up`], and watch the group with [`RaftJournal::status`].
+//! Apply the records to your own state with [`RaftJournal::follow`], store that state with
+//! [`RaftJournal::snapshot`] so a restart replays only what follows, wait out a restart with
+//! [`RaftJournal::catch_up`], watch the group with [`RaftJournal::status`], and replace a
+//! voter with [`RaftJournal::set_voters`].
 //!
 //! ```
 //! # #[tokio::main(flavor = "multi_thread")]
@@ -37,6 +39,14 @@
 //! # Ok(()) }
 //! ```
 //!
+//! # Operations
+//!
+//! - **A node whose directory is lost rejoins under a new id.** It has forgotten its vote
+//!   and could vote twice in one term. Open it empty with a new id and call
+//!   [`set_voters`](RaftJournal::set_voters) on the leader without the old one.
+//! - **Logs.** openraft logs every vote at `INFO` under the target `openraft`. Filter it, for
+//!   example with `RUST_LOG=info,openraft=warn`.
+//!
 //! [openraft]: https://docs.rs/openraft
 
 mod local;
@@ -45,7 +55,7 @@ mod store;
 mod wire;
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     path::{Path, PathBuf},
     pin::pin,
@@ -56,7 +66,7 @@ use std::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use futures_util::Stream;
 use openraft::{
-    Config, Raft, RaftMetrics, ReadPolicy, SnapshotPolicy,
+    ChangeMembers, Config, Raft, RaftMetrics, ReadPolicy, SnapshotPolicy,
     async_runtime::watch::WatchReceiver as _, impls::BasicNode,
 };
 use serde::{Deserialize, Serialize};
@@ -65,7 +75,7 @@ pub use local::{LocalNetwork, LocalTransport};
 pub use status::{Peer, Role, Status};
 pub use wire::{MAX_MESSAGE_BYTES, Transport};
 
-use crate::{Error, Fact, Head, Outcome, Owed, PublicKey, Record, SigningKey, ledger};
+use crate::{Error, Fact, Head, Outcome, Owed, PublicKey, Record, SigningKey, Snapshot, ledger};
 use store::{LogStore, StateMachine};
 use wire::{Network, Request, Response};
 
@@ -367,6 +377,82 @@ impl RaftJournal {
         self.raft.initialize(voters).await.map_err(raft_error)
     }
 
+    /// Makes `voters` the group's voters, on the leader: new ids join as learners, which
+    /// openraft brings up to date, before the voter set changes by joint consensus; ids left
+    /// out are removed. Addresses of nodes already in the group stay as they are.
+    ///
+    /// To replace a node whose machine died, name the survivors and a fresh node with a new
+    /// id. A call that timed out, or ran into another change, completes when called again.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Rejected`] for an empty set, [`Error::NotLeader`] on another node,
+    /// [`Error::TimedOut`] when the change did not complete within `timeout`; while new
+    /// nodes are still catching up, the voters are unchanged. [`Error::Raft`].
+    pub async fn set_voters<A: Into<String>>(
+        &self,
+        voters: impl IntoIterator<Item = (u64, A)>,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let voters: BTreeMap<u64, String> = voters
+            .into_iter()
+            .map(|(id, addr)| (id, addr.into()))
+            .collect();
+        if voters.is_empty() {
+            return Err(Error::Rejected("a group needs at least one voter".into()));
+        }
+        if !self.is_leader() {
+            return Err(Error::NotLeader {
+                leader: self.leader().filter(|&l| l != self.id),
+            });
+        }
+        let change = async {
+            let members: BTreeSet<u64> = self.metrics(|m| {
+                m.membership_config
+                    .membership()
+                    .nodes()
+                    .map(|(id, _)| *id)
+                    .collect()
+            });
+            for (&id, addr) in voters.iter().filter(|(id, _)| !members.contains(id)) {
+                let node = BasicNode { addr: addr.clone() };
+                self.raft
+                    .add_learner(id, node, true)
+                    .await
+                    .map_err(|e| self.write_error(&e))?;
+            }
+            // One target: these voters, and no other node (a learner left by a timed-out
+            // call included).
+            let ids: BTreeSet<u64> = voters.keys().copied().collect();
+            let mut edit = vec![ChangeMembers::ReplaceAllVoters(ids.clone())];
+            let others: BTreeSet<u64> = members.difference(&ids).copied().collect();
+            if !others.is_empty() {
+                edit.push(ChangeMembers::RemoveNodes(others));
+            }
+            self.raft
+                .change_membership(ChangeMembers::Batch(edit), false)
+                .await
+                .map_err(|e| self.write_error(&e))?;
+            Ok(())
+        };
+        tokio::time::timeout(timeout, change)
+            .await
+            .map_err(|_| Error::TimedOut)?
+    }
+
+    /// `NotLeader` for a write refused by a follower, else [`Error::Raft`].
+    fn write_error(
+        &self,
+        e: &openraft::error::RaftError<TypeConfig, openraft::error::ClientWriteError<TypeConfig>>,
+    ) -> Error {
+        match e.forward_to_leader() {
+            Some(forward) => Error::NotLeader {
+                leader: forward.leader_id.filter(|&l| l != self.id),
+            },
+            None => raft_error(e),
+        }
+    }
+
     /// The current leader, if this node knows one.
     #[must_use]
     pub fn leader(&self) -> Option<u64> {
@@ -549,6 +635,54 @@ impl RaftJournal {
                 return Ok(records);
             }
         }
+    }
+
+    /// Reads record `seq` from this node's journal.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] beyond this node's head, else as [`Journal::record`](crate::Journal::record).
+    pub fn record(&self, seq: u64) -> Result<Record, Error> {
+        self.state.with_journal(|journal| journal.record(seq))?
+    }
+
+    /// Checks a head published earlier against this node's journal, as
+    /// [`Journal::check`](crate::Journal::check) does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Journal::check`](crate::Journal::check).
+    pub fn check(&self, head: &Head) -> Result<(), Error> {
+        self.state.with_journal(|journal| journal.check(head))?
+    }
+
+    /// Stores `state`, your fold of every record up to `seq`, as this node's snapshot; the
+    /// newest two are kept. Snapshots are this node's own: every node folds and snapshots
+    /// for itself. After a restart, load [`latest_snapshot`](Self::latest_snapshot) and
+    /// [`follow`](Self::follow) from its sequence.
+    ///
+    /// Folded state outlives spool erasure: keep [`SpoolRef`](crate::SpoolRef)s in it,
+    /// never the personal bytes themselves.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::OutOfRange`] when `seq` is beyond this node's head, [`Error::Io`].
+    pub fn snapshot(&self, seq: u64, state: &[u8]) -> Result<Head, Error> {
+        // Look up the head under the journal lock; write without holding it.
+        let target = self
+            .state
+            .with_journal(|journal| journal.snapshot_target(seq))??;
+        target.write(state)
+    }
+
+    /// This node's newest snapshot that is intact, signed when the group signs, and whose
+    /// head is a record of its journal.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`], [`Error::Broken`].
+    pub fn latest_snapshot(&self) -> Result<Option<Snapshot>, Error> {
+        self.state.with_journal(crate::Journal::latest_snapshot)?
     }
 
     /// Every record this node applies after `seq`, in order and once: first those it has,

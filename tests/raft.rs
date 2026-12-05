@@ -90,6 +90,17 @@ impl Group {
         }
     }
 
+    /// Appends a batch on the current leader, sent again like [`append`](Self::append).
+    async fn append_all(&self, facts: impl IntoIterator<Item = Fact>) -> factlog::Head {
+        let facts: Vec<Fact> = facts.into_iter().collect();
+        loop {
+            match self.leader().await.append_all(facts.clone()).await {
+                Err(Error::NotLeader { .. }) => {}
+                result => return result.unwrap(),
+            }
+        }
+    }
+
     /// Waits until every running node has applied the same head, and returns the journals.
     async fn converged(&self) -> Vec<Vec<u8>> {
         for _ in 0..400 {
@@ -550,6 +561,8 @@ async fn the_leader_reports_a_lost_spare() {
     use factlog::raft::Role;
     let group = Group::start(fast()).await;
     group.append(Fact::new("k", b"x".to_vec())).await;
+    // A follower that has not received the membership entry yet is still a learner.
+    group.converged().await;
     let leader = group.leader().await.clone();
     let follower = group
         .nodes
@@ -589,4 +602,272 @@ async fn the_leader_reports_a_lost_spare() {
     );
     assert!(!leader.status().peers[&follower.id()].reachable);
     assert!(leader.is_leader(), "still a quorum");
+}
+
+// Lifecycle: the service's snapshots, replacing voters, reads like any journal.
+
+fn snapshot_file(node: &RaftJournal, seq: u64) -> std::path::PathBuf {
+    node.journal_dir()
+        .join("snapshots")
+        .join(format!("{seq:020}.snap"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_bounds_the_replay_after_a_restart() {
+    use futures_util::StreamExt;
+    let mut group = Group::start(fast()).await;
+    let node = group.node(2).clone();
+    assert_eq!(node.snapshot(0, b"empty").unwrap(), factlog::Head::EMPTY);
+    assert_eq!(node.latest_snapshot().unwrap().unwrap().state(), b"empty");
+    for batch in 0..5u8 {
+        group
+            .append_all((0..10).map(|i| Fact::new("k", vec![batch, i])))
+            .await;
+    }
+    group.converged().await;
+
+    let head = node.snapshot(40, b"fold to 40").unwrap();
+    assert_eq!(head.seq, 40);
+    assert_eq!(head.digest, node.record(40).unwrap().digest());
+    assert!(matches!(
+        node.snapshot(51, b"ahead"),
+        Err(Error::OutOfRange { seq: 51, head: 50 })
+    ));
+    assert!(!snapshot_file(&node, 51).exists(), "nothing stored");
+    drop(node);
+
+    group.stop(2).await;
+    group.restart(2).await;
+    let node = group.node(2).clone();
+    node.catch_up(WAIT).await.unwrap();
+    let snapshot = node.latest_snapshot().unwrap().unwrap();
+    assert_eq!((snapshot.seq(), snapshot.state()), (40, &b"fold to 40"[..]));
+    let rest: Vec<u64> = node
+        .follow(snapshot.seq())
+        .take(10)
+        .map(|r| r.unwrap().seq())
+        .collect()
+        .await;
+    assert_eq!(rest, (41..=50).collect::<Vec<_>>());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_intact_snapshots_signed_by_the_group_load() {
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let group = Group::start(fast().sign_with(key.clone())).await;
+    for i in 0..5u8 {
+        group.append(Fact::new("k", vec![i])).await;
+    }
+    group.converged().await;
+    let node = group.node(1);
+    node.snapshot(2, b"older").unwrap();
+    node.snapshot(4, b"newer").unwrap();
+    let path = snapshot_file(node, 4);
+    let data = std::fs::read(&path).unwrap();
+    let header_end = data.iter().position(|&b| b == b'\n').unwrap();
+    let header = String::from_utf8(data[..header_end].to_vec()).unwrap();
+
+    let mut altered = data.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    let unsigned = format!("{}}}", &header[..header.find(",\"key\"").unwrap()]);
+    let foreign = header.replace(
+        &key.public_key().to_string(),
+        &SigningKey::from_bytes(&[8; 32]).public_key().to_string(),
+    );
+    for bad in [
+        altered,
+        [unsigned.as_bytes(), &data[header_end..]].concat(),
+        [foreign.as_bytes(), &data[header_end..]].concat(),
+    ] {
+        std::fs::write(&path, bad).unwrap();
+        let loaded = node.latest_snapshot().unwrap().unwrap();
+        assert_eq!((loaded.seq(), loaded.state()), (2, &b"older"[..]));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn storing_a_snapshot_does_not_stall_the_node() {
+    let group = Group::start(fast()).await;
+    group.append(Fact::new("k", b"x".to_vec())).await;
+    group.converged().await;
+    let leader = group.leader().await.id();
+    let node = group
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.id() != leader)
+        .unwrap()
+        .clone();
+    let big = vec![7u8; 64 << 20];
+    let writer = {
+        let node = node.clone();
+        tokio::task::spawn_blocking(move || node.snapshot(1, &big))
+    };
+    for i in 0..5u8 {
+        group.append(Fact::new("k", vec![i])).await;
+    }
+    let head = group.leader().await.head();
+    while node.head() != head {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(writer.await.unwrap().unwrap().seq, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_stays_valid_across_a_snapshot_install() {
+    let group = Group::start(fast().snapshot_every(3)).await;
+    group.append(Fact::new("k", b"x".to_vec())).await;
+    group.converged().await;
+    let leader = group.leader().await.id();
+    let lagging = (1..=3).find(|&id| id != leader).unwrap();
+    group.node(lagging).snapshot(1, b"at 1").unwrap();
+    group.network.isolate(lagging);
+    for i in 0..12u8 {
+        group.append(Fact::new("k", vec![i])).await;
+    }
+    group.network.heal(lagging);
+    group.converged().await;
+    let snapshot = group.node(lagging).latest_snapshot().unwrap().unwrap();
+    assert_eq!((snapshot.seq(), snapshot.state()), (1, &b"at 1"[..]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_voter_is_replaced_by_a_fresh_node() {
+    let mut group = Group::start(fast()).await;
+    for i in 0..20u8 {
+        group.append(Fact::new("k", vec![i])).await;
+    }
+    // Node 3's machine dies with its disk.
+    group.stop(3).await;
+    let fresh = group.open(4).await;
+    group.nodes.push(Some(fresh));
+
+    let change = async {
+        group
+            .leader()
+            .await
+            .set_voters([(1, "1"), (2, "2"), (4, "4")], WAIT)
+            .await
+    };
+    let appends = async {
+        let mut acked = Vec::new();
+        for i in 0..20u8 {
+            acked.push(group.append(Fact::new("during", vec![i])).await.seq);
+        }
+        acked
+    };
+    let (changed, acked) = tokio::join!(change, appends);
+    changed.unwrap();
+
+    let journals = group.converged().await;
+    assert!(all_equal(&journals), "1, 2 and 4 hold the same journal");
+    let journal = Journal::open_read_only(group.node(4).journal_dir()).unwrap();
+    assert!(acked.iter().all(|&seq| seq <= journal.len()));
+    assert_eq!(journal.len(), 40);
+
+    let leader = group.leader().await;
+    assert_eq!(
+        leader.status().voters.into_iter().collect::<Vec<_>>(),
+        [1, 2, 4]
+    );
+    let deadline = std::time::Instant::now() + WAIT;
+    while leader.status().spare() != Some(1) {
+        assert!(std::time::Instant::now() < deadline, "no spare again");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    group.append(Fact::new("after", Vec::new())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn voter_changes_are_bounded_and_made_on_the_leader() {
+    let group = Group::start(fast()).await;
+    group.append(Fact::new("k", b"x".to_vec())).await;
+    group.converged().await;
+    let leader = group.leader().await.clone();
+    let follower = group
+        .nodes
+        .iter()
+        .flatten()
+        .find(|n| n.id() != leader.id())
+        .unwrap();
+    let voters = |node: &RaftJournal| node.status().voters.into_iter().collect::<Vec<_>>();
+
+    assert!(matches!(
+        follower.set_voters([(1, "1"), (2, "2")], WAIT).await,
+        Err(Error::NotLeader { leader: Some(l) }) if l == leader.id()
+    ));
+    assert!(matches!(
+        leader.set_voters(Vec::<(u64, &str)>::new(), WAIT).await,
+        Err(Error::Rejected(_))
+    ));
+    // Node 9 never answers.
+    assert!(matches!(
+        leader
+            .set_voters(
+                [(1, "1"), (2, "2"), (3, "3"), (9, "9")],
+                Duration::from_secs(1)
+            )
+            .await,
+        Err(Error::TimedOut)
+    ));
+    assert_eq!(voters(&leader), [1, 2, 3]);
+    // The current set: nothing changes but the stray learner goes.
+    leader
+        .set_voters([(1, "1"), (2, "2"), (3, "3")], WAIT)
+        .await
+        .unwrap();
+    assert_eq!(voters(&leader), [1, 2, 3]);
+    group.append(Fact::new("k", b"still".to_vec())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_leader_can_remove_itself() {
+    let group = Group::start(fast()).await;
+    group.append(Fact::new("k", b"x".to_vec())).await;
+    let old = group.leader().await.clone();
+    let rest: Vec<u64> = (1..=3).filter(|&id| id != old.id()).collect();
+    old.set_voters(rest.iter().map(|&id| (id, id.to_string())), WAIT)
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + WAIT;
+    let new = loop {
+        if let Some(node) = rest
+            .iter()
+            .map(|&id| group.node(id))
+            .find(|n| n.is_leader())
+        {
+            break node.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "no new leader");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(!old.is_leader());
+    let head = new.append(Fact::new("k", b"after".to_vec())).await.unwrap();
+    assert_eq!(head.seq, 2);
+    assert_eq!(new.status().voters.into_iter().collect::<Vec<_>>(), rest);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_reads_records_and_checks_heads_like_a_journal() {
+    let group = Group::start(fast()).await;
+    for i in 0..3u8 {
+        group.append(Fact::new("k", vec![i])).await;
+    }
+    let published = group.leader().await.head();
+    for i in 3..5u8 {
+        group.append(Fact::new("k", vec![i])).await;
+    }
+    group.converged().await;
+    for node in group.nodes.iter().flatten() {
+        assert_eq!(node.record(3).unwrap().body(), [2]);
+        assert!(matches!(
+            node.record(6),
+            Err(Error::OutOfRange { seq: 6, head: 5 })
+        ));
+        node.check(&published).unwrap();
+        let mut changed = published;
+        changed.digest = node.record(2).unwrap().digest();
+        assert!(node.check(&changed).is_err());
+    }
 }
