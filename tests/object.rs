@@ -225,8 +225,10 @@ async fn an_oversized_segment_is_refused_unread() {
 async fn a_batch_over_the_segment_limit_writes_nothing() {
     let store = memory();
     let mut journal = created(&store).await;
-    let facts = (0..9).map(|_| Fact::new("k", vec![0; MAX_BODY_BYTES]));
-    let err = journal.append_all(facts).await.unwrap_err();
+    // Six full binary bodies exceed 64 MiB with base64 and framing.
+    let mut facts = (0..9).map(|_| Fact::new("k", vec![0; MAX_BODY_BYTES]));
+    let err = journal.append_all(&mut facts).await.unwrap_err();
+    assert_eq!(facts.len(), 3);
     assert!(
         matches!(
             err,
@@ -899,4 +901,323 @@ async fn a_failing_merge_never_fails_an_append() {
     assert_eq!(chunks(&store).await, Vec::<Path>::new());
     let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
     assert_eq!(reader.head(), journal.head());
+}
+
+#[tokio::test]
+async fn a_foreign_delivery_cannot_settle_an_object_obligation() {
+    let mut a = created(&memory()).await;
+    let mut b = created(&memory()).await;
+    a.append(Fact::new("k", vec![1]).owe("dest")).await.unwrap();
+    let head = b.append(Fact::new("k", vec![2]).owe("dest")).await.unwrap();
+    for outcome in [factlog::Outcome::Delivered, factlog::Outcome::Abandoned] {
+        assert!(matches!(
+            b.settle(&a.owed()[0], outcome).await,
+            Err(Error::NotOwed { .. })
+        ));
+        assert_eq!(b.head(), head);
+        assert_eq!(b.owed().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn inconsistent_piece_responses_fail_before_exposing_records() {
+    let store = Faulty::new(1, Faults::default());
+    let backend: Arc<dyn ObjectStore> = store.clone();
+    let mut writer = created(&backend).await;
+    writer.append(Fact::new("k", vec![1])).await.unwrap();
+    for fault in ["size", "range", "short", "long"] {
+        store.set(Faults {
+            bad_get: Some(fault),
+            ..Faults::default()
+        });
+        assert!(
+            matches!(
+                writer.record(1).await,
+                Err(Error::Broken {
+                    reason: Reason::Changed,
+                    ..
+                })
+            ),
+            "{fault}"
+        );
+        assert!(
+            ObjectJournal::open_read_only(backend.clone(), PREFIX)
+                .await
+                .is_err(),
+            "{fault}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stalled_first_piece_retains_request_and_byte_reservations() {
+    use futures_util::FutureExt;
+    let (control, store) = faulty(Faults::default());
+    let mut writer = created(&store).await;
+    for n in 0..20 {
+        writer.append(Fact::new("k", vec![n])).await.unwrap();
+    }
+    control.take_gets();
+    for (mode, expected) in [("stall", 16), ("large", 4)] {
+        control.set(Faults {
+            bad_get: Some(mode),
+            ..Faults::default()
+        });
+        for _ in 0..3 {
+            // Later GETs can finish, but the first claim stays pending. Drop
+            // the entire window at that point and retry from scratch.
+            let open = ObjectJournal::open_read_only(store.clone(), PREFIX);
+            assert!(open.now_or_never().is_none());
+            assert_eq!(control.take_gets(), expected);
+        }
+    }
+    control.set(Faults::default());
+    let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
+    assert_eq!(reader.head(), writer.head());
+    assert_eq!(control.take_gets(), writer.segments());
+}
+
+#[tokio::test]
+async fn inconsistent_readback_never_confirms_or_reuses_a_pending_slot() {
+    for fault in ["size", "range", "short", "long"] {
+        let (control, store) = faulty(Faults::default());
+        let mut writer = created(&store).await;
+        control.set(Faults {
+            bad_get: Some(fault),
+            put_unacknowledged: 1000,
+            ..Faults::default()
+        });
+        assert!(matches!(
+            writer.append(Fact::new("one", vec![1])).await,
+            Err(Error::Store(_))
+        ));
+        control.set(Faults::default());
+        assert!(matches!(
+            writer.append(Fact::new("two", vec![2])).await,
+            Err(Error::Poisoned)
+        ));
+        let reopened = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
+        assert_eq!(bodies(&reopened).await, vec![vec![1]]);
+    }
+}
+
+#[tokio::test]
+async fn reverse_completion_reports_the_first_corruption_in_order() {
+    let (control, store) = faulty(Faults::default());
+    three_batches(&store).await;
+    put(&store, &segment(2), b"unfinished".to_vec()).await;
+    put(&store, &segment(3), b"invalid\n".to_vec()).await;
+    control.set(Faults {
+        bad_get: Some("reverse"),
+        ..Faults::default()
+    });
+    let failure = tokio::time::timeout(Duration::from_secs(3), broken(store))
+        .await
+        .unwrap();
+    assert_eq!(
+        failure,
+        (
+            1,
+            Reason::Malformed("a segment that ends with a complete line")
+        )
+    );
+}
+
+#[tokio::test]
+async fn object_reopen_preserves_raw_json_spelling() {
+    let store = memory();
+    let mut journal = created(&store).await;
+    let value = r#"{ "n": -0.00e+2 }"#;
+    journal
+        .append(Fact::raw_json("k", value).unwrap())
+        .await
+        .unwrap();
+    drop(journal);
+    let journal = ObjectJournal::open(store, PREFIX).await.unwrap();
+    let record = journal.record(1).await.unwrap();
+    assert!(record.is_json());
+    assert_eq!(record.body(), value.as_bytes());
+}
+
+#[tokio::test]
+#[ignore = "timing trial with simulated remote latency"]
+async fn maintenance_latency() {
+    use std::time::Instant;
+    for every in [20, 0] {
+        let (control, store) = faulty(Faults {
+            latency: Duration::from_millis(2),
+            ..Faults::default()
+        });
+        let mut journal = merging(&store, every).await;
+        let mut writes = Vec::new();
+        let mut maintenance = Duration::ZERO;
+        for i in 1..=200 {
+            let start = Instant::now();
+            journal
+                .append(Fact::new("one", vec![42; 256]))
+                .await
+                .unwrap();
+            writes.push(start.elapsed());
+            if every == 0 && (i + 1) % 20 == 0 {
+                let start = Instant::now();
+                journal.merge().await.unwrap().unwrap();
+                maintenance += start.elapsed();
+            }
+        }
+        writes.sort();
+        eprintln!(
+            "merge_every={every}, 200 writes, p50 {:?}, p99 {:?}, max {:?}, explicit merge time {maintenance:?}, {} GETs",
+            writes[99],
+            writes[197],
+            writes[199],
+            control.take_gets()
+        );
+        assert_eq!(chunks(&store).await.len(), 10);
+        let reopened = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
+        assert_eq!(reopened.head(), journal.head());
+    }
+}
+
+#[tokio::test]
+async fn terminal_chunk_index_never_wraps() {
+    let store = memory();
+    let path = Path::from(format!("{PREFIX}/chunks/{:020}-{:020}.jsonl", 1, u64::MAX));
+    put(&store, &path, Vec::new()).await;
+    ObjectJournal::open_read_only(store.clone(), PREFIX)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ObjectJournal::open(store.clone(), PREFIX).await,
+        Err(Error::Exhausted)
+    ));
+    assert!(store.head(&segment(0)).await.is_err());
+}
+
+#[tokio::test]
+async fn exhausted_term_refuses_a_claim_before_writing() {
+    let store = memory();
+    let mut journal = created(&store).await;
+    journal.append(Fact::new("one", vec![])).await.unwrap();
+    let bytes = String::from_utf8(get(&store, &segment(2)).await).unwrap();
+    let changed = bytes.replace("\"term\":1,", &format!("\"term\":{},", u64::MAX));
+    put(&store, &segment(2), changed.into_bytes()).await;
+    ObjectJournal::open_read_only(store.clone(), PREFIX)
+        .await
+        .unwrap();
+    assert!(matches!(
+        ObjectJournal::open(store.clone(), PREFIX).await,
+        Err(Error::Exhausted)
+    ));
+    assert!(store.head(&segment(3)).await.is_err());
+}
+
+#[tokio::test]
+async fn last_slot_remains_auditable_after_merge() {
+    let store = memory();
+    let path = Path::from(format!(
+        "{PREFIX}/chunks/{:020}-{:020}.jsonl",
+        1,
+        u64::MAX - 2
+    ));
+    put(&store, &path, Vec::new()).await;
+    let mut writer = ObjectJournal::open(store.clone(), PREFIX).await.unwrap();
+    let head = writer.append(Fact::new("last", vec![])).await.unwrap();
+    assert!(matches!(
+        writer.append(Fact::new("extra", vec![])).await,
+        Err(Error::Exhausted)
+    ));
+    assert_eq!(
+        writer.merge().await.unwrap(),
+        Some((u64::MAX - 1, u64::MAX))
+    );
+    let reader = ObjectJournal::open_read_only(store.clone(), PREFIX)
+        .await
+        .unwrap();
+    assert_eq!(reader.segments(), u64::MAX);
+    assert_eq!(reader.unmerged_segments(), 0);
+    assert_eq!(reader.head(), head);
+    assert!(store.head(&segment(0)).await.is_err());
+}
+
+#[tokio::test]
+async fn default_appends_leave_maintenance_to_the_caller() {
+    let (control, store) = faulty(Faults::default());
+    let mut writer = created(&store).await;
+    control.take_gets();
+    control.set(Faults {
+        bad_get: Some("stall"),
+        ..Faults::default()
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for _ in 0..1001 {
+            writer.append(Fact::new("k", vec![])).await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(control.take_gets(), 0);
+    assert_eq!(writer.unmerged_segments(), 1002);
+    control.set(Faults::default());
+    assert_eq!(writer.merge().await.unwrap(), Some((1, 1002)));
+    assert_eq!(writer.unmerged_segments(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_merge_is_bounded_and_retries_only_identical_bytes() {
+    use futures_util::FutureExt;
+    let (control, store) = faulty(Faults::default());
+    let mut writer = created(&store).await;
+    for i in 0..20 {
+        writer.append(Fact::new("k", vec![i])).await.unwrap();
+    }
+    control.take_gets();
+    control.set(Faults {
+        bad_get: Some("stall"),
+        ..Faults::default()
+    });
+    assert!(writer.merge().now_or_never().is_none());
+    assert_eq!(control.take_gets(), 16);
+    assert_eq!(chunks(&store).await, [] as [Path; 0]);
+    control.set(Faults {
+        hang_next_put: true,
+        ..Faults::default()
+    });
+    assert!(writer.merge().now_or_never().is_none());
+    assert_eq!(writer.unmerged_segments(), 21);
+    control.set(Faults::default());
+    let paths = chunks(&store).await;
+    assert_eq!(paths.len(), 1);
+    let mut bytes = get(&store, &paths[0]).await;
+    bytes[0] ^= 1;
+    put(&store, &paths[0], bytes.clone()).await;
+    assert!(matches!(
+        writer.merge().await,
+        Err(Error::Broken {
+            reason: Reason::Changed,
+            ..
+        })
+    ));
+    assert_eq!(writer.unmerged_segments(), 21);
+    bytes[0] ^= 1;
+    put(&store, &paths[0], bytes).await;
+    control.set(Faults {
+        bad_get: Some("reverse"),
+        ..Faults::default()
+    });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), writer.merge())
+            .await
+            .unwrap()
+            .unwrap(),
+        Some((1, 21))
+    );
+    assert_eq!(writer.unmerged_segments(), 0);
+    control.set(Faults::default());
+    assert_eq!(
+        ObjectJournal::open_read_only(store, PREFIX)
+            .await
+            .unwrap()
+            .head(),
+        writer.head()
+    );
 }

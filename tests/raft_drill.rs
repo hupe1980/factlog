@@ -1,4 +1,4 @@
-//! The three-voter failover drill: a writer appends under load, the leader is killed,
+//! The three-voter failover drill: a writer appends under load, the leader is isolated,
 //! the others take over within 20 s, and every acknowledged record is on every survivor
 //! exactly once.
 
@@ -136,24 +136,24 @@ async fn the_group_survives_its_leader() {
     ));
 
     tokio::time::sleep(LOAD).await;
-    // Kill the leader: no goodbye, cut off mid-load.
+    // Isolate the leader: no goodbye, cut off mid-load.
     let victim = leader(&nodes).expect("a leader under load");
     let victim_id = victim.id();
     network.isolate(victim_id);
-    let killed_at = Instant::now();
+    let isolated_at = Instant::now();
     // The takeover ends with the first acknowledgement from another node.
     let takeover = loop {
         let first = acks
             .lock()
             .unwrap()
             .iter()
-            .find(|(at, id)| *at > killed_at && *id != victim_id)
-            .map(|(at, _)| *at - killed_at);
+            .find(|(at, id)| *at > isolated_at && *id != victim_id)
+            .map(|(at, _)| *at - isolated_at);
         if let Some(takeover) = first {
             break takeover;
         }
         assert!(
-            killed_at.elapsed() < TAKEOVER_LIMIT,
+            isolated_at.elapsed() < TAKEOVER_LIMIT,
             "no takeover within {TAKEOVER_LIMIT:?}"
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -177,7 +177,7 @@ async fn the_group_survives_its_leader() {
         .copied()
         .unwrap_or_default();
     println!(
-        "raft drill: pass · {} acknowledged records ({} in the journal) · leader {victim_id} killed · takeover {} ms (longest gap between acknowledgements {} ms) · survivors identical",
+        "raft drill: pass · {} acknowledged records ({} in the journal) · leader {victim_id} isolated · takeover {} ms (longest gap between acknowledgements {} ms) · survivors identical",
         acknowledged.len(),
         journal.len(),
         takeover.as_millis(),

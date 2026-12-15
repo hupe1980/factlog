@@ -13,7 +13,7 @@
 //! journal claims the next segment number, so an older writer's next append is refused and
 //! it is [deposed](Error::Deposed). The chain never forks and no acknowledged record is
 //! lost. The segments, concatenated in order, are a journal in the published format:
-//! `cat segments/*.jsonl | factlog verify -`. Writers also copy runs of segments into
+//! `cat segments/*.jsonl | factlog verify -`. Writers can copy runs of segments into
 //! chunks (see [`ObjectJournal::merge`]), so a long-lived journal opens from a few objects.
 //!
 //! ```
@@ -39,6 +39,7 @@
 
 use std::{collections::VecDeque, fmt, sync::Arc, time::SystemTime};
 
+use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, path::Path};
 
@@ -68,6 +69,7 @@ type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 /// holds the bytes of a run of segments.
 #[derive(Clone)]
 struct Segment {
+    size: u64,
     /// The segment or chunk object.
     path: Path,
     /// The last segment number it covers.
@@ -92,7 +94,7 @@ struct Listed {
 /// A segment write whose outcome is not known yet.
 struct Pending {
     number: u64,
-    bytes: Vec<u8>,
+    bytes: Bytes,
     head: Head,
     effects: Vec<Effect>,
 }
@@ -123,12 +125,12 @@ pub struct ObjectOptions {
 }
 
 impl ObjectOptions {
-    /// Merge the segments into a chunk every `segments` appends (default 1 000; 0 turns it
-    /// off), so opening a long-lived journal reads a few objects instead of every segment.
+    /// Opt into inline merges after `segments` unmerged slots, including claims.
+    /// The default (zero) leaves maintenance to [`ObjectJournal::merge`].
     ///
-    /// The append that reaches the count also merges: one read per segment since the last
-    /// chunk, after the append is durable. To keep every append's latency flat, set 0 and
-    /// call [`ObjectJournal::merge`] from a background task instead.
+    /// Inline maintenance delays acknowledgement after the segment is durable.
+    /// Failures leave the backlog for a later attempt. Use explicit merges to
+    /// control when this work runs and receive any error directly.
     pub fn merge_every(mut self, segments: u64) -> Self {
         self.merge_every = segments;
         self
@@ -217,8 +219,10 @@ pub struct ObjectJournal {
     deposed: Option<u64>,
     poisoned: bool,
     pending: Option<Pending>,
-    /// `segments[i]` is segment `i + 1`.
+    /// Verified pieces in journal order. A chunk can cover multiple slots.
     segments: Vec<Segment>,
+    /// Index immediately after the last verified chunk.
+    merge_start: usize,
     term: u64,
     spool: ObjectSpool,
     ledger: Ledger,
@@ -254,7 +258,7 @@ impl ObjectJournal {
             clock: Arc::new(SystemTime::now),
             key: None,
             trust: Vec::new(),
-            merge_every: 1_000,
+            merge_every: 0,
         }
     }
 
@@ -281,7 +285,8 @@ impl ObjectJournal {
     ///
     /// [`Error::NotFound`], [`Error::Broken`] naming the first broken record,
     /// [`Error::Busy`] when other writers kept claiming, [`Error::Unsupported`] when the
-    /// store ignores conditional create, [`Error::Store`].
+    /// store ignores conditional create, [`Error::Exhausted`] when there is no room
+    /// for a new writer term or a claim followed by a write, [`Error::Store`].
     pub async fn open(
         store: Arc<dyn ObjectStore>,
         prefix: impl Into<Path>,
@@ -323,6 +328,7 @@ impl ObjectJournal {
             poisoned: false,
             pending: None,
             segments: Vec::new(),
+            merge_start: 0,
             term: 0,
             spool,
             ledger: Ledger::default(),
@@ -372,6 +378,11 @@ impl ObjectJournal {
     fn cut(&mut self) {
         let signed = self.signed_head();
         self.segments.retain(|s| s.end.seq <= signed.seq);
+        self.merge_start = self
+            .segments
+            .iter()
+            .rposition(|s| s.chunk)
+            .map_or(0, |i| i + 1);
         self.ledger.rollback();
     }
 
@@ -425,6 +436,14 @@ impl ObjectJournal {
         self.segments.last().map_or(0, |s| s.last)
     }
 
+    /// Number of individual segment objects following the last verified chunk,
+    /// including empty claims. Call [`Self::merge`] at a convenient boundary
+    /// when at least two are waiting.
+    #[must_use]
+    pub fn unmerged_segments(&self) -> usize {
+        self.segments.len() - self.merge_start
+    }
+
     /// This writer's term: unique to its session. For a reader, the last record's.
     #[must_use]
     pub fn term(&self) -> u64 {
@@ -455,8 +474,8 @@ impl ObjectJournal {
             .join(format!("{first:020}-{last:020}.jsonl"))
     }
 
-    fn next_number(&self) -> u64 {
-        self.segments() + 1
+    fn next_number(&self) -> Result<u64, Error> {
+        self.segments().checked_add(1).ok_or(Error::Exhausted)
     }
 
     /// Reads and verifies what follows the pieces already verified: chunks first, then
@@ -526,22 +545,17 @@ impl ObjectJournal {
                 });
             }
         }
-        let mut chosen = Vec::new();
-        let mut next = known + 1;
-        loop {
-            let best = all
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.first == next)
-                .max_by_key(|(_, c)| c.last)
-                .map(|(i, _)| i);
-            let Some(i) = best else {
-                return Ok(chosen);
-            };
-            let chunk = all.swap_remove(i);
-            next = chunk.last + 1;
-            chosen.push(chunk);
-        }
+        // A single ordered pass also handles overlapping chunks from racing writers.
+        all.sort_unstable_by_key(|c| (c.first, std::cmp::Reverse(c.last)));
+        let mut covered = known;
+        all.retain(|chunk| {
+            if covered.checked_add(1) != Some(chunk.first) {
+                return false;
+            }
+            covered = chunk.last;
+            true
+        });
+        Ok(all)
     }
 
     async fn verify_new(
@@ -552,7 +566,7 @@ impl ObjectJournal {
     ) -> Result<(), Error> {
         // Verify every piece up to the first defect, so the error names the record after
         // the last good one.
-        let mut expected = known + 1;
+        let mut covered = known;
         let mut defect = None;
         let mut good = 0;
         for piece in &found {
@@ -561,6 +575,7 @@ impl ObjectJournal {
             } else {
                 MAX_SEGMENT_BYTES
             };
+            let expected = covered.checked_add(1).ok_or(Error::Exhausted)?;
             if piece.first != expected {
                 defect = Some(Reason::MissingSegment { number: expected });
                 break;
@@ -571,37 +586,45 @@ impl ObjectJournal {
                 });
                 break;
             }
-            expected = piece.last + 1;
+            covered = piece.last;
             good += 1;
         }
         found.truncate(good);
         let store = &self.store;
-        let paths: Vec<Path> = found.iter().map(|p| p.path.clone()).collect();
-        let mut bodies = stream::iter(paths)
-            .map(|path| async move { read(store, &path).await })
-            .buffered(PARALLEL_READS);
-        let mut pieces = found.into_iter();
-        while let Some(bytes) = bodies.next().await {
-            let Some(piece) = pieces.next() else { break };
-            let broken = |reason| Error::Broken {
-                seq: replay.chain.head.seq + 1,
-                reason,
-            };
-            let limit = if piece.chunk {
-                MAX_CHUNK_BYTES
-            } else {
-                MAX_SEGMENT_BYTES
-            };
-            let bytes = bytes?.ok_or_else(|| {
-                broken(Reason::MissingSegment {
-                    number: piece.first,
-                })
-            })?;
-            if bytes.len() > limit {
-                return Err(broken(Reason::SegmentTooLarge {
-                    number: piece.first,
-                }));
+        let mut pieces = found.into_iter().peekable();
+        let mut bodies = stream::FuturesOrdered::new();
+        let mut available = MAX_CHUNK_BYTES as u64;
+        loop {
+            // Ordered futures retain completed bodies until their turn. Charge those
+            // bodies too, and only refill after verification has dropped the bytes.
+            while bodies.len() < PARALLEL_READS
+                && pieces.peek().is_some_and(|p| p.size <= available)
+            {
+                let Some(piece) = pieces.next() else { break };
+                available -= piece.size;
+                bodies.push_back(async move {
+                    let result = read_piece(store, &piece.path, Some(piece.size)).await;
+                    (piece, result)
+                });
             }
+            let Some((piece, result)) = bodies.next().await else {
+                break;
+            };
+            available += piece.size;
+            let bytes = match result? {
+                Body::Complete(bytes) => bytes,
+                other => {
+                    return Err(Error::Broken {
+                        seq: replay.chain.head.seq + 1,
+                        reason: match other {
+                            Body::Missing => Reason::MissingSegment {
+                                number: piece.first,
+                            },
+                            _ => Reason::Changed,
+                        },
+                    });
+                }
+            };
             let start = replay.chain.head.seq;
             verify::segment(&bytes, replay, |_, _| {})?;
             // A signing writer ends its segment with the signature; records after the last
@@ -615,7 +638,11 @@ impl ObjectJournal {
                     reason: Reason::Unsigned,
                 });
             }
+            if piece.chunk {
+                self.merge_start = self.segments.len() + 1;
+            }
             self.segments.push(Segment {
+                size: piece.size,
                 path: piece.path,
                 last: piece.last,
                 chunk: piece.chunk,
@@ -636,10 +663,17 @@ impl ObjectJournal {
     /// the store refuses a second create of it.
     async fn claim(&mut self) -> Result<(), Error> {
         for _ in 0..MAX_CLAIMS {
-            let number = self.next_number();
-            match self.put_create(number, Vec::new()).await {
+            let number = self.next_number()?;
+            // A claim needs both a new term and room for a subsequent write.
+            number.checked_add(1).ok_or(Error::Exhausted)?;
+            let term = self
+                .last_term()
+                .checked_add(1)
+                .ok_or(Error::Exhausted)?
+                .max(number);
+            match self.put_create(number, Bytes::new()).await {
                 Put::Done => {
-                    match self.put_create(number, Vec::new()).await {
+                    match self.put_create(number, Bytes::new()).await {
                         Put::Refused => {}
                         Put::Done => {
                             return Err(Error::Unsupported("conditional create (If-None-Match)"));
@@ -647,13 +681,14 @@ impl ObjectJournal {
                         Put::Failed(e) => return Err(Error::Store(e)),
                     }
                     self.segments.push(Segment {
+                        size: 0,
                         path: self.segment_path(number),
                         last: number,
                         chunk: false,
                         end: self.head(),
                         term: self.last_term(),
                     });
-                    self.term = (self.last_term() + 1).max(number);
+                    self.term = term;
                     return Ok(());
                 }
                 Put::Failed(object_store::Error::NotImplemented { .. }) => {
@@ -666,19 +701,17 @@ impl ObjectJournal {
         Err(Error::Busy)
     }
 
-    async fn put_create(&self, number: u64, bytes: Vec<u8>) -> Put {
-        self.put_create_at(&self.segment_path(number), bytes).await
+    async fn put_create(&self, number: u64, bytes: Bytes) -> Put {
+        self.put_create_at(&self.segment_path(number), bytes.into())
+            .await
     }
 
-    async fn put_create_at(&self, path: &Path, bytes: Vec<u8>) -> Put {
+    async fn put_create_at(&self, path: &Path, payload: PutPayload) -> Put {
         let options = PutOptions {
             mode: PutMode::Create,
             ..PutOptions::default()
         };
-        let result = self
-            .store
-            .put_opts(path, PutPayload::from(bytes), options)
-            .await;
+        let result = self.store.put_opts(path, payload, options).await;
         match result {
             Ok(_) => Put::Done,
             Err(
@@ -700,6 +733,9 @@ impl ObjectJournal {
 
     /// Appends facts in order as one segment: one store round trip for the batch.
     ///
+    /// Encoding stops at the first record that exceeds the segment limit. The
+    /// reported size includes that record. No part of a rejected batch is written.
+    ///
     /// If this future is dropped after the write was sent, the next call finds out whether
     /// the store applied it, so a cancelled append is never mistaken for a takeover.
     ///
@@ -707,26 +743,22 @@ impl ObjectJournal {
     ///
     /// [`Error::Deposed`] when another writer took over, [`Error::Poisoned`] after a write
     /// whose outcome could not be resolved, [`Error::InvalidKind`], [`Error::TooLarge`],
-    /// [`Error::ReadOnly`], [`Error::Clock`], [`Error::Store`].
+    /// [`Error::Exhausted`] when no segment slot remains, [`Error::ReadOnly`],
+    /// [`Error::Clock`], [`Error::Store`].
     pub async fn append_all(
         &mut self,
         facts: impl IntoIterator<Item = Fact>,
     ) -> Result<Head, Error> {
-        let facts: Vec<Fact> = facts.into_iter().collect();
         self.write_batch(facts, false).await
     }
 
     /// Writes `facts` as one segment, ending with a signature when the journal signs (or
     /// a signature alone when `seal_only`).
-    async fn write_batch(&mut self, facts: Vec<Fact>, seal_only: bool) -> Result<Head, Error> {
-        let result = self.write_segment(facts, seal_only).await;
-        if result.is_ok() {
-            self.merge_if_due().await;
-        }
-        result
-    }
-
-    async fn write_segment(&mut self, facts: Vec<Fact>, seal_only: bool) -> Result<Head, Error> {
+    async fn write_batch(
+        &mut self,
+        facts: impl IntoIterator<Item = Fact>,
+        seal_only: bool,
+    ) -> Result<Head, Error> {
         self.writable().await?;
         let time = time::format((self.clock)()).ok_or(Error::Clock)?;
         let mut bytes = Vec::new();
@@ -737,6 +769,7 @@ impl ObjectJournal {
             let start = bytes.len();
             let seq = head.seq + 1;
             record::encode(&mut bytes, seq, self.term, &time, &head.digest, &fact);
+            check_segment_size(bytes.len())?;
             let digest = Digest::of(&bytes[start..]);
             effects.extend(ledger::effects(seq, &fact, &digest));
             head = Head { seq, digest };
@@ -749,18 +782,26 @@ impl ObjectJournal {
             let seq = head.seq + 1;
             let fact = Fact::signature(verify::signature_body(key, &head));
             record::encode(&mut bytes, seq, self.term, &time, &head.digest, &fact);
+            check_segment_size(bytes.len())?;
             head = Head {
                 seq,
                 digest: Digest::of(&bytes[start..]),
             };
         }
-        if bytes.len() > MAX_SEGMENT_BYTES {
-            return Err(Error::TooLarge {
-                size: bytes.len(),
-                limit: MAX_SEGMENT_BYTES,
-            });
+        let result = self.write_segment(bytes.into(), head, effects).await;
+        if result.is_ok() {
+            self.merge_if_due().await;
         }
-        let number = self.next_number();
+        result
+    }
+
+    async fn write_segment(
+        &mut self,
+        bytes: Bytes,
+        head: Head,
+        effects: Vec<Effect>,
+    ) -> Result<Head, Error> {
+        let number = self.next_number()?;
         self.pending = Some(Pending {
             number,
             bytes: bytes.clone(),
@@ -793,6 +834,7 @@ impl ObjectJournal {
     fn commit(&mut self) {
         if let Some(pending) = self.pending.take() {
             self.segments.push(Segment {
+                size: pending.bytes.len() as u64,
                 path: self.segment_path(pending.number),
                 last: pending.number,
                 chunk: false,
@@ -881,17 +923,17 @@ impl ObjectJournal {
             return Ok(());
         };
         let number = pending.number;
-        match read(&self.store, &self.segment_path(number)).await {
-            Ok(Some(stored)) if stored == pending.bytes => {
+        match read_piece(&self.store, &self.segment_path(number), None).await {
+            Ok(Body::Complete(stored)) if stored == pending.bytes => {
                 self.commit();
                 Ok(())
             }
-            Ok(Some(_)) => {
+            Ok(Body::Complete(_)) => {
                 self.pending = None;
                 Err(self.depose(number))
             }
-            Ok(None) => {
-                // Not there now, but a late write may still land: never write this number.
+            Ok(Body::Missing | Body::Changed) => {
+                // Missing or inconsistent evidence cannot rule out a late write.
                 self.pending = None;
                 self.poisoned = true;
                 Err(Error::Poisoned)
@@ -953,35 +995,30 @@ impl ObjectJournal {
         }
     }
 
-    /// Reads segment `index` again and checks it ends where the open verified it.
+    /// Reads a verified piece again and checks it ends where the open verified it.
     async fn reread(
         &self,
-        index: usize,
+        expected: &Segment,
         chain: &mut Chain,
         mut each: impl FnMut(Record),
     ) -> Result<Vec<u8>, Error> {
-        let first = chain.head.seq + 1;
+        let body = read_piece(&self.store, &expected.path, Some(expected.size)).await?;
+        Self::verify_piece(expected, body, chain, &mut each)
+    }
+
+    fn verify_piece(
+        expected: &Segment,
+        body: Body,
+        chain: &mut Chain,
+        mut each: impl FnMut(Record),
+    ) -> Result<Vec<u8>, Error> {
         let changed = Error::Broken {
-            seq: first,
+            seq: chain.head.seq + 1,
             reason: Reason::Changed,
         };
-        let Some(expected) = self.segments.get(index) else {
+        let Body::Complete(bytes) = body else {
             return Err(changed);
         };
-        let bytes = read(&self.store, &expected.path)
-            .await?
-            .ok_or(Error::Broken {
-                seq: first,
-                reason: Reason::Changed,
-            })?;
-        let limit = if expected.chunk {
-            MAX_CHUNK_BYTES
-        } else {
-            MAX_SEGMENT_BYTES
-        };
-        if bytes.len() > limit {
-            return Err(changed);
-        }
         let mut replay = Replay::rereading(*chain);
         verify::segment(&bytes, &mut replay, |parsed, digest| {
             each(parsed.into_record(digest));
@@ -999,8 +1036,9 @@ impl ObjectJournal {
     /// instead of many. Returns the segment range merged, if there were at least two.
     ///
     /// The chunk holds exactly the segments' bytes and is written create-only; segments are
-    /// never deleted, so merging cannot lose or change what was acknowledged. Writers merge
-    /// on their own every [`merge_every`](ObjectOptions::merge_every) segments.
+    /// never deleted. At most sixteen reads run concurrently. This method borrows
+    /// the writer until it returns. Schedule it between batches or opt into
+    /// [`merge_every`](ObjectOptions::merge_every) for inline maintenance.
     ///
     /// # Errors
     ///
@@ -1010,41 +1048,22 @@ impl ObjectJournal {
         if self.read_only {
             return Err(Error::ReadOnly);
         }
-        let start = self
-            .segments
-            .iter()
-            .rposition(|s| s.chunk)
-            .map_or(0, |i| i + 1);
-        if self.segments.len() < start + 2 {
+        let start = self.merge_start;
+        let (count, size) = chunk_prefix(self.segments[start..].iter().map(|piece| piece.size));
+        let end = start + count;
+        if count < 2 {
             return Ok(None);
         }
-        let mut chain = self.chain_before(start);
-        let mut bytes = Vec::new();
-        let mut end = start;
-        for index in start..self.segments.len() {
-            let mut next = chain;
-            let piece = self.reread(index, &mut next, |_| {}).await?;
-            if bytes.len() + piece.len() > MAX_CHUNK_BYTES {
-                break;
-            }
-            bytes.extend_from_slice(&piece);
-            chain = next;
-            end = index + 1;
-        }
-        if end < start + 2 {
-            return Ok(None);
-        }
-        let first = start
-            .checked_sub(1)
-            .and_then(|i| self.segments.get(i))
-            .map_or(1, |s| s.last + 1);
+        let payload = self.chunk_payload(start, end).await?;
+        let first = self.segments[start].last;
         let last_piece = self.segments[end - 1].clone();
         let path = self.chunk_path(first, last_piece.last);
-        match self.put_create_at(&path, bytes.clone()).await {
+        match self.put_create_at(&path, payload.clone()).await {
             Put::Done => {}
             // Another writer merged the same range: it must hold the same bytes.
             Put::Refused => {
-                if read(&self.store, &path).await?.as_deref() != Some(&bytes[..]) {
+                if !matches!(read_piece(&self.store, &path, Some(size)).await?, Body::Complete(other) if same_payload(&payload, &other))
+                {
                     return Err(Error::Broken {
                         seq: self.chain_before(start).head.seq + 1,
                         reason: Reason::Changed,
@@ -1056,6 +1075,7 @@ impl ObjectJournal {
         self.segments.splice(
             start..end,
             [Segment {
+                size,
                 path,
                 last: last_piece.last,
                 chunk: true,
@@ -1063,13 +1083,41 @@ impl ObjectJournal {
                 term: last_piece.term,
             }],
         );
+        self.merge_start = start + 1;
         Ok(Some((first, last_piece.last)))
+    }
+
+    // The full range already fits the chunk limit, including any completed
+    // out-of-order reads. Move the verified buffers into the upload in order.
+    async fn chunk_payload(&self, start: usize, end: usize) -> Result<PutPayload, Error> {
+        let mut chain = self.chain_before(start);
+        let mut reads = stream::iter(start..end)
+            .map(|index| {
+                let piece = &self.segments[index];
+                read_piece(&self.store, &piece.path, Some(piece.size))
+            })
+            .buffered(PARALLEL_READS);
+        let mut parts = Vec::new();
+        for piece in &self.segments[start..end] {
+            let body = reads.try_next().await?.ok_or(Error::Broken {
+                seq: chain.head.seq + 1,
+                reason: Reason::Changed,
+            })?;
+            let bytes = Self::verify_piece(piece, body, &mut chain, |_| {})?;
+            if !bytes.is_empty() {
+                parts.push(Bytes::from(bytes));
+            }
+        }
+        Ok(parts.into_iter().collect())
     }
 
     /// Merges when enough segments follow the last chunk; never fails the caller.
     async fn merge_if_due(&mut self) {
-        let since = self.segments.iter().rev().take_while(|s| !s.chunk).count() as u64;
-        if self.merge_every > 0 && since >= self.merge_every {
+        if self.merge_every == 0 {
+            return;
+        }
+        let since = self.unmerged_segments() as u64;
+        if since >= self.merge_every {
             // A failed merge leaves the segments as they are: the next one tries again.
             let _ = self.merge().await;
         }
@@ -1108,10 +1156,10 @@ impl ObjectJournal {
         let index = self.segments.partition_point(|s| s.end.seq < seq);
         match self.segments.get(index) {
             Some(s) if s.end.seq == seq => Ok(s.end.digest),
-            Some(_) => {
+            Some(segment) => {
                 let mut chain = self.chain_before(index);
                 let mut found = None;
-                self.reread(index, &mut chain, |record| {
+                self.reread(segment, &mut chain, |record| {
                     if record.seq == seq {
                         found = Some(record.digest);
                     }
@@ -1208,6 +1256,50 @@ impl ObjectJournal {
     }
 }
 
+fn check_segment_size(size: usize) -> Result<(), Error> {
+    if size > MAX_SEGMENT_BYTES {
+        return Err(Error::TooLarge {
+            size,
+            limit: MAX_SEGMENT_BYTES,
+        });
+    }
+    Ok(())
+}
+
+fn chunk_prefix(sizes: impl Iterator<Item = u64>) -> (usize, u64) {
+    let mut size = 0;
+    let mut count = 0;
+    for next in sizes {
+        if next > MAX_CHUNK_BYTES as u64 - size {
+            break;
+        }
+        size += next;
+        count += 1;
+    }
+    (count, size)
+}
+
+#[test]
+fn chunk_prefix_keeps_claims_and_stops_at_the_first_overflow() {
+    let limit = MAX_CHUNK_BYTES as u64;
+    let slot = limit / 4;
+    assert_eq!(
+        chunk_prefix([slot, slot, slot, slot, 0, 1, 0].into_iter()),
+        (5, limit)
+    );
+    assert_eq!(chunk_prefix([1, u64::MAX, 1].into_iter()), (1, 1));
+}
+
+fn same_payload(payload: &PutPayload, mut other: &[u8]) -> bool {
+    for part in payload {
+        let Some(rest) = other.strip_prefix(part.as_ref()) else {
+            return false;
+        };
+        other = rest;
+    }
+    other.is_empty()
+}
+
 /// `<20 digits>-<20 digits>.jsonl`, first ≤ last.
 fn chunk_range(name: &str) -> Option<(u64, u64)> {
     let (first, last) = name.strip_suffix(".jsonl")?.split_once('-')?;
@@ -1229,6 +1321,54 @@ fn segment_number(name: &str) -> Option<u64> {
 }
 
 /// An object's bytes, or `None` when it does not exist.
+enum Body {
+    Complete(Vec<u8>),
+    Changed,
+    Missing,
+}
+
+/// Only pending writes lack a pinned size. A competitor may have won the
+/// slot with a different length. Verify its complete segment before deciding.
+async fn read_piece(
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    pinned: Option<u64>,
+) -> Result<Body, Error> {
+    let result = match store.get(path).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotFound { .. }) => return Ok(Body::Missing),
+        Err(e) => return Err(Error::Store(e)),
+    };
+    let size = result.meta.size;
+    let limit = if pinned.is_some() {
+        MAX_CHUNK_BYTES
+    } else {
+        MAX_SEGMENT_BYTES
+    };
+    if pinned.is_some_and(|expected| size != expected)
+        || result.range != (0..size)
+        || size > limit as u64
+    {
+        return Ok(Body::Changed);
+    }
+    let Ok(cap) = usize::try_from(size) else {
+        return Ok(Body::Changed);
+    };
+    let mut bytes = Vec::with_capacity(cap);
+    let mut fragments = result.into_stream();
+    while let Some(fragment) = fragments.try_next().await.map_err(Error::Store)? {
+        if fragment.len() > cap - bytes.len() {
+            return Ok(Body::Changed);
+        }
+        bytes.extend_from_slice(&fragment);
+    }
+    if bytes.len() == cap {
+        Ok(Body::Complete(bytes))
+    } else {
+        Ok(Body::Changed)
+    }
+}
+
 async fn read(store: &Arc<dyn ObjectStore>, path: &Path) -> Result<Option<Vec<u8>>, Error> {
     match store.get(path).await {
         Ok(result) => Ok(Some(result.bytes().await.map_err(Error::Store)?.to_vec())),
@@ -1278,7 +1418,7 @@ impl ObjectRecords<'_> {
             let (after, buffer) = (self.after, &mut self.buffer);
             let result = self
                 .journal
-                .reread(self.next, &mut self.chain, |record| {
+                .reread(segment, &mut self.chain, |record| {
                     if record.seq > after {
                         buffer.push_back(record);
                     }

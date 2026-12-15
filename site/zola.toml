@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/factlog"
-title = "factlog: a tamper-evident journal of decided facts for Rust"
-description = "factlog is a Rust library for an append-only, hash-chained journal of decided facts: verifiable with sha256sum, signed, crash-safe, with a transactional outbox and failover on S3 or Raft."
+title = "factlog · Tamper-evident audit log for Rust"
+description = "Append decisions to a SHA-256 hash chain, verify signed JSON Lines and track pending deliveries with factlog. Use local files, object storage or Raft."
 default_language = "en"
 compile_sass = false
 minify_html = true
@@ -26,5 +26,5 @@ include_content = true
 repo = "https://github.com/hupe1980/factlog"
 crate = "https://crates.io/crates/factlog"
 api = "https://docs.rs/factlog"
-version = "0.1"
+version = "0.5.0"
 msrv = "1.89"

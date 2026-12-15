@@ -10,18 +10,18 @@
   "@graph": [
     {
       "@type": "TechArticle",
-      "headline": "{{ item.title }}",
-      "description": "{{ item.description | default(value=config.description) }}",
+      "headline": {{ item.title | json_encode | safe }},
+      "description": {{ item.description | default(value=config.description) | json_encode | safe }},
       "url": "{{ current_url | safe }}",
-      "isPartOf": {"@type": "WebSite", "name": "factlog", "url": "{{ config.base_url }}/"},
-      "about": {"@type": "SoftwareSourceCode", "name": "factlog", "codeRepository": "{{ config.extra.repo }}", "programmingLanguage": "Rust"}
+      "isPartOf": {"@type": "WebSite", "name": "factlog", "url": "{{ config.base_url | safe }}/"},
+      "about": {"@type": "SoftwareSourceCode", "name": "factlog", "codeRepository": {{ config.extra.repo | json_encode | safe }}, "programmingLanguage": "Rust"}
     },
     {
       "@type": "BreadcrumbList",
       "itemListElement": [
-        {"@type": "ListItem", "position": 1, "name": "factlog", "item": "{{ config.base_url }}/"},
+        {"@type": "ListItem", "position": 1, "name": "factlog", "item": "{{ config.base_url | safe }}/"},
         {"@type": "ListItem", "position": 2, "name": "Docs", "item": "{{ docs.permalink | safe }}"}{% if page %},
-        {"@type": "ListItem", "position": 3, "name": "{{ page.title }}", "item": "{{ page.permalink | safe }}"}{% endif %}
+        {"@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }}, "item": "{{ page.permalink | safe }}"}{% endif %}
       ]
     }
   ]

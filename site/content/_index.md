@@ -1,22 +1,23 @@
 +++
-title = "factlog: a tamper-evident journal of decided facts for Rust"
-description = "factlog is a Rust library for an append-only, hash-chained journal of decided facts: verifiable with sha256sum, signed, crash-safe, with a transactional outbox and failover on S3 or Raft."
+title = "factlog · Tamper-evident audit log for Rust"
+description = "Append decisions to a SHA-256 hash chain, verify signed JSON Lines and track pending deliveries with factlog. Use local files, object storage or Raft."
 +++
 
 ```rust
 use factlog::{Fact, Journal};
 
-let mut journal = Journal::options().create(true).open("data/journal")?;
+let mut journal = Journal::create("data/journal")?;
+let head = journal.append_all([
+    Fact::json("count", &3_u64)?,
+    Fact::json("count", &5_u64)?.owe("export"),
+])?;
 
-// Append what you decided, and what it owes.
-journal.append(Fact::json("seats.granted", &granted)?.owe("mailer"))?;
+// Keep this head outside the writer.
+println!("{head}");
+drop(journal);
 
-// On start, fold the records back into state.
-for record in journal.records()? {
-    state.apply(&record?);
-}
-
-// Publish the head; check against it later.
-let head = journal.head();      // 1:68e2f0ba…
-journal.check(&head)?;
+// Reopen and check the recorded history.
+let reader = Journal::open_read_only("data/journal")?;
+reader.check(&head)?;
+assert_eq!(reader.owed().len(), 1);
 ```

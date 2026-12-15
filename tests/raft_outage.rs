@@ -35,7 +35,7 @@ impl Subscriber for Warnings {
     fn exit(&self, _: &span::Id) {}
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_down_voter_is_logged_a_few_times_and_catches_up_promptly() {
     let warnings = Arc::new(AtomicUsize::new(0));
     tracing::subscriber::set_global_default(Warnings(Arc::clone(&warnings))).unwrap();
@@ -62,10 +62,7 @@ async fn a_down_voter_is_logged_a_few_times_and_catches_up_promptly() {
         .unwrap();
     let leader = Arc::clone(&nodes[usize::try_from(leader - 1).unwrap()]);
     let down = nodes.iter().find(|n| n.id() != leader.id()).unwrap().id();
-    leader
-        .append(Fact::new("tick", b"0".to_vec()))
-        .await
-        .unwrap();
+    synchronize(&leader, &nodes).await;
 
     let before = warnings.load(Ordering::Relaxed);
     let stopped = nodes.remove(usize::try_from(down - 1).unwrap());
@@ -78,7 +75,13 @@ async fn a_down_voter_is_logged_a_few_times_and_catches_up_promptly() {
         leader
             .append(Fact::new("tick", b"1".to_vec()))
             .await
-            .unwrap();
+            .unwrap_or_else(|error| {
+                panic!(
+                    "append during outage failed after {:?}: {error}, survivors: {:?}",
+                    down_at.elapsed(),
+                    nodes.iter().map(|node| node.status()).collect::<Vec<_>>()
+                )
+            });
         tokio::time::sleep(Duration::from_millis(250)).await;
         if early.is_none() && down_at.elapsed() >= Duration::from_secs(5) {
             early = Some(warnings.load(Ordering::Relaxed) - before);
@@ -135,4 +138,20 @@ async fn a_down_voter_is_logged_a_few_times_and_catches_up_promptly() {
         recovered < Duration::from_secs(2),
         "caught up after {recovered:?}"
     );
+}
+
+async fn synchronize(leader: &RaftJournal, nodes: &[Arc<RaftJournal>]) {
+    let initial = leader
+        .append(Fact::new("tick", b"0".to_vec()))
+        .await
+        .unwrap();
+
+    // A majority acknowledgement alone can leave the surviving follower
+    // bootstrapping. Start the outage with all three voters at the same head.
+    for node in nodes {
+        assert_eq!(
+            node.catch_up(Duration::from_secs(20)).await.unwrap(),
+            initial
+        );
+    }
 }

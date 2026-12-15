@@ -18,6 +18,18 @@ factlog builds the outbox into the journal: **a fact names the deliveries it owe
 own record**. The decision and the obligation are one write, so there is no moment where
 one exists without the other.
 
+## What counts as the same delivery?
+
+Keep the `Owed` value until the receiver confirms delivery. Both `Delivered` and
+`Abandoned` must match the outstanding sequence, destination and delivery ID.
+The ID binds the original record digest to the destination. A replica with identical
+history can use the same receipt after failover. A different record at the same
+position cannot settle it.
+
+`settle_all` preserves input order. One missing, duplicated or mismatched delivery
+rejects the whole batch. Raft checks again in committed order, so only one racing
+settlement can write an outcome. Refresh `owed()` before retrying.
+
 ## Owe, deliver, settle
 
 ```rust

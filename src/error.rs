@@ -39,11 +39,32 @@ pub enum Error {
         /// What is wrong with it.
         reason: Reason,
     },
+    /// An audit required a signature but found none.
+    MissingSignature {
+        /// Complete records with no signature.
+        unsigned: u64,
+        /// Bytes after the final complete line.
+        dropped_bytes: u64,
+    },
+    /// A strict audit could only accept a prefix.
+    Incomplete {
+        /// Records following the last signature.
+        unsigned: u64,
+        /// Bytes after the last complete line.
+        dropped_bytes: u64,
+    },
     /// The journal ends before a published head: records were cut from the end.
     Truncated {
         /// The head that was published.
         published: Head,
         /// The journal's own head.
+        journal: Head,
+    },
+    /// A valid journal continues beyond the exact head requested.
+    Extended {
+        /// The expected final record.
+        expected: Head,
+        /// The actual last record.
         journal: Head,
     },
     /// The journal's record at `seq` is not the one a published head names.
@@ -89,6 +110,8 @@ pub enum Error {
         /// The segment the other writer holds.
         segment: u64,
     },
+    /// An object journal has no remaining writer term or segment slot.
+    Exhausted,
     /// Other writers kept claiming the journal while this one tried to open it.
     Busy,
     /// This Raft node is not the leader; append on the leader (if one is known).
@@ -99,6 +122,11 @@ pub enum Error {
     /// A replicated append was not committed in time. Its outcome is unknown: it may still
     /// be committed. Check the journal, or retry with facts the fold can recognise twice.
     TimedOut,
+    /// A conditional append lost a race. No fact in the batch was written.
+    HeadChanged {
+        /// The journal head when the condition was checked.
+        actual: Head,
+    },
     /// The replicated journal rejected a batch when applying it (every node did).
     Rejected(String),
     /// An error from the Raft group.
@@ -121,13 +149,18 @@ pub enum Error {
 }
 
 impl Error {
-    /// Whether this error says the journal cannot be trusted (broken, truncated or forked),
+    /// Whether the input failed an integrity or verification policy check,
     /// as opposed to an operational error such as I/O or a lock.
     #[must_use]
     pub fn is_integrity(&self) -> bool {
         matches!(
             self,
-            Error::Broken { .. } | Error::Truncated { .. } | Error::Forked { .. }
+            Error::MissingSignature { .. }
+                | Error::Incomplete { .. }
+                | Error::Broken { .. }
+                | Error::Extended { .. }
+                | Error::Truncated { .. }
+                | Error::Forked { .. }
         )
     }
 
@@ -147,6 +180,7 @@ impl From<io::Error> for Error {
 }
 
 impl fmt::Display for Error {
+    #[allow(clippy::too_many_lines)] // One arm per public error.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Io {
@@ -177,6 +211,18 @@ impl fmt::Display for Error {
                 "an earlier write failed and could not be rolled back; reopen the journal",
             ),
             Error::Broken { seq, reason } => write!(f, "record {seq} is broken: {reason}"),
+            Error::MissingSignature { .. } => f.write_str("no signature found in the journal"),
+            Error::Incomplete {
+                unsigned,
+                dropped_bytes,
+            } => write!(
+                f,
+                "incomplete journal: {unsigned} unsigned records, {dropped_bytes} trailing bytes"
+            ),
+            Error::Extended { expected, journal } => write!(
+                f,
+                "extended: expected the journal to end at {expected}, found {journal}"
+            ),
             Error::Truncated { published, journal } => write!(
                 f,
                 "truncated: the published head is {published} but the journal ends at {journal}"
@@ -225,11 +271,13 @@ impl fmt::Display for Error {
             Error::NotLeader { leader: None } => {
                 f.write_str("not the leader, and no leader is known yet: retry shortly")
             }
+            Error::HeadChanged { actual } => write!(f, "journal head changed to {actual}"),
             Error::Rejected(why) => write!(f, "rejected by the replicated journal: {why}"),
             Error::TimedOut => f.write_str(
                 "the append was not committed in time; it may still be (check before retrying)",
             ),
             Error::Raft(why) => write!(f, "raft: {why}"),
+            Error::Exhausted => f.write_str("object journal has no remaining term or segment slot"),
             Error::Busy => f.write_str("other writers kept claiming the journal; try again later"),
             Error::Unsupported(what) => write!(
                 f,

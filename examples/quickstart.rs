@@ -7,18 +7,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 struct Granted {
-    user: String,
     seats: u32,
 }
 
 fn main() -> Result<(), factlog::Error> {
-    let dir = std::env::temp_dir().join("factlog-quickstart");
-    let mut journal = Journal::options().create(true).open(&dir)?;
+    let work = tempfile::tempdir()?;
+    let dir = work.path();
+    let mut journal = Journal::create(dir)?;
 
-    let fact = Granted {
-        user: "u-17".into(),
-        seats: 3,
-    };
+    let fact = Granted { seats: 3 };
     journal.append(Fact::json("seats.granted", &fact)?)?;
 
     let mut seats = 0;

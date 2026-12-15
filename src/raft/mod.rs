@@ -10,6 +10,13 @@
 //! you hand what arrives to [`RaftJournal::handle`]. [`LocalNetwork`] connects nodes in one
 //! process.
 //!
+//! Upgrade every voter and learner together before writing. Older nodes cannot
+//! decode the new batch encoding. The journal record format stays the same.
+//!
+//! Use [`RaftJournal::append_if_head`] for decisions based on a specific head.
+//! [`RaftJournal::confirm_leadership`] asks a quorum for the current term and
+//! [`RaftJournal::leadership_lost`] lets a worker stop when that leadership ends.
+//!
 //! Apply the records to your own state with [`RaftJournal::follow`], store that state with
 //! [`RaftJournal::snapshot`] so a restart replays only what follows, wait out a restart with
 //! [`RaftJournal::catch_up`], watch the group with [`RaftJournal::status`], and replace a
@@ -53,12 +60,13 @@
 //! [openraft]: https://docs.rs/openraft
 
 mod local;
+mod replay;
 mod status;
 mod store;
 mod wire;
 
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
     pin::pin,
@@ -75,8 +83,9 @@ use openraft::{
 use serde::{Deserialize, Serialize};
 
 pub use local::{LocalNetwork, LocalTransport};
+pub use replay::Replay;
 pub use status::{Peer, Role, Status};
-pub use wire::{MAX_MESSAGE_BYTES, Transport};
+pub use wire::{MAX_MESSAGE_BYTES, SnapshotSize, Transport};
 
 use crate::{Error, Fact, Head, Outcome, Owed, PublicKey, Record, SigningKey, Snapshot, ledger};
 use store::{LogStore, StateMachine};
@@ -93,12 +102,29 @@ openraft::declare_raft_types!(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Batch {
     time_ms: u64,
-    facts: Vec<WireFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expected: Option<Head>,
+    #[serde(flatten)]
+    payload: Payload,
+}
+
+// Distinct keys prevent older nodes from ignoring new preconditions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Payload {
+    Entries(Vec<WireFact>),
+    Settlements(Vec<ledger::Settlement>),
+    // Only historical logs used this key and stored outcomes without IDs.
+    Facts(Vec<WireFact>),
 }
 
 impl fmt::Display for Batch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "batch of {} facts at {}", self.facts.len(), self.time_ms)
+        let n = match &self.payload {
+            Payload::Entries(v) | Payload::Facts(v) => v.len(),
+            Payload::Settlements(v) => v.len(),
+        };
+        write!(f, "batch of {n} facts at {}", self.time_ms)
     }
 }
 
@@ -129,13 +155,8 @@ impl WireFact {
         let body = BASE64
             .decode(&self.body)
             .map_err(|e| Error::Rejected(format!("body is not base64: {e}")))?;
-        Ok(Fact::from_parts(
-            self.kind,
-            body,
-            self.json,
-            self.owes,
-            self.settles,
-        ))
+        Fact::from_parts(self.kind, body, self.json, self.owes, self.settles)
+            .map_err(|err| Error::Rejected(err.to_string()))
     }
 }
 
@@ -146,6 +167,8 @@ pub enum Applied {
     Nothing,
     /// The journal's head after the batch.
     Head(Head),
+    /// A conditional append found a different head.
+    HeadChanged(Head),
     /// Every node rejected the batch: it broke a journal rule.
     Rejected(String),
 }
@@ -288,6 +311,7 @@ impl RaftJournal {
     ///
     /// # Errors
     ///
+    /// [`Error::Locked`] if another writer owns the journal,
     /// [`Error::AlreadyExists`] when `dir` holds a journal this node did not write,
     /// [`Error::Broken`], [`Error::Io`], [`Error::Raft`].
     pub async fn open<T: Transport>(
@@ -304,17 +328,6 @@ impl RaftJournal {
         transport: T,
         options: RaftOptions,
     ) -> Result<Arc<RaftJournal>, Error> {
-        let raft_dir = dir.join("raft");
-        let journal_dir = dir.join("journal");
-        let log = LogStore::open(&raft_dir).map_err(Error::io(&raft_dir))?;
-        let pristine = log.is_pristine().map_err(Error::io(&raft_dir))?;
-        let state = StateMachine::open(
-            &journal_dir,
-            &raft_dir,
-            options.key.clone(),
-            options.trust.clone(),
-            pristine,
-        )?;
         let config = Config {
             cluster_name: "factlog".into(),
             heartbeat_interval: millis(options.heartbeat),
@@ -327,6 +340,20 @@ impl RaftJournal {
         }
         .validate()
         .map_err(raft_error)?;
+        let raft_dir = dir.join("raft");
+        let journal_dir = dir.join("journal");
+        // Both stores may repair files on open. Acquire the file writer's lock first.
+        let owner = store::ownership(&journal_dir)?;
+        let log = LogStore::open(&raft_dir, Arc::clone(&owner)).map_err(Error::io(&raft_dir))?;
+        let bounds = log.bounds().map_err(Error::io(&raft_dir))?;
+        let state = StateMachine::open(
+            &journal_dir,
+            &raft_dir,
+            options.key.clone(),
+            options.trust.clone(),
+            bounds,
+            owner,
+        )?;
         let transport = Arc::new(transport);
         let ask: Ask = {
             let transport = Arc::clone(&transport);
@@ -507,13 +534,59 @@ impl RaftJournal {
         }
     }
 
-    /// Whether this node leads its group now: a quorum acknowledged it within openraft's
-    /// leader lease (the longest election timeout). The followers refuse to elect a rival
-    /// for as long, so a leader cut off from its group stops leading here first. Its
-    /// pending appends fail with [`Error::TimedOut`] instead of hanging.
+    /// Local hint based on recent quorum contact within the leader lease.
+    /// No network I/O. For fresh confirmation use [`confirm_leadership`](Self::confirm_leadership).
     #[must_use]
     pub fn is_leader(&self) -> bool {
-        self.status().leading
+        self.metrics(|m| !status::remaining(m, self.lease).is_zero())
+    }
+
+    /// Ask a quorum to confirm this node as leader and return the authorizing term.
+    /// Waits for local application through openraft's read index. Leadership may
+    /// change immediately afterwards. Fence external effects with the returned term.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotLeader`] on a follower, [`Error::TimedOut`] at the deadline,
+    /// or [`Error::Raft`] if the quorum read fails.
+    pub async fn confirm_leadership(&self, timeout: Duration) -> Result<u64, Error> {
+        let read = tokio::time::timeout(
+            timeout,
+            self.raft.ensure_linearizable(ReadPolicy::ReadIndex),
+        )
+        .await
+        .map_err(|_| Error::TimedOut)?
+        .map_err(|e| match e.forward_to_leader() {
+            Some(forward) => Error::NotLeader {
+                leader: forward.leader_id.filter(|&id| id != self.id),
+            },
+            None => raft_error(e),
+        })?;
+        Ok(read.committed_leader_id().term)
+    }
+
+    /// Wait until this node no longer observes itself leading in `term`.
+    /// Returns immediately if already stale. Watches metrics and lease expiry,
+    /// including when a partition leaves the metrics silent. Safe to cancel.
+    pub async fn leadership_lost(&self, term: u64) {
+        let mut metrics = self.raft.metrics();
+        loop {
+            let left = {
+                let m = metrics.borrow_and_update();
+                if m.current_term != term {
+                    return;
+                }
+                status::remaining(&m, self.lease)
+            };
+            if left.is_zero()
+                || matches!(
+                    tokio::time::timeout(left, metrics.changed()).await,
+                    Ok(Err(_))
+                )
+            {
+                return;
+            }
+        }
     }
 
     /// Appends one fact. It returns once a majority committed it and this node applied it.
@@ -531,28 +604,71 @@ impl RaftJournal {
     ///
     /// [`Error::NotLeader`] on a follower, the journal's rules ([`Error::InvalidKind`], …)
     /// before anything is sent, [`Error::Rejected`] if the batch broke a rule by the time it
-    /// was applied, [`Error::Raft`].
+    /// was applied, [`Error::TimedOut`] when the outcome is unknown, or [`Error::Raft`].
     pub async fn append_all(&self, facts: impl IntoIterator<Item = Fact>) -> Result<Head, Error> {
+        self.append_checked(None, facts).await
+    }
+
+    /// Append one fact only if the journal still ends at `expected`.
+    ///
+    /// # Errors
+    ///
+    /// As [`append_all_if_head`](Self::append_all_if_head).
+    pub async fn append_if_head(&self, expected: Head, fact: Fact) -> Result<Head, Error> {
+        self.append_all_if_head(expected, [fact]).await
+    }
+
+    /// Compare sequence and digest when applying the committed entry, then append
+    /// the whole batch atomically. Use the head your decision was based on.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::HeadChanged`] writes no records. Rebuild the decision from the new
+    /// history. Other errors as for [`append_all`](Self::append_all).
+    pub async fn append_all_if_head(
+        &self,
+        expected: Head,
+        facts: impl IntoIterator<Item = Fact>,
+    ) -> Result<Head, Error> {
+        self.append_checked(Some(expected), facts).await
+    }
+
+    async fn append_checked(
+        &self,
+        expected: Option<Head>,
+        facts: impl IntoIterator<Item = Fact>,
+    ) -> Result<Head, Error> {
         let facts: Vec<Fact> = facts.into_iter().collect();
         for fact in &facts {
             fact.check()?;
         }
-        self.propose(&facts).await
+        self.propose(expected, || {
+            Payload::Entries(facts.iter().map(WireFact::from_fact).collect())
+        })
+        .await
     }
 
-    async fn propose(&self, facts: &[Fact]) -> Result<Head, Error> {
+    async fn propose(
+        &self,
+        expected: Option<Head>,
+        payload: impl Fn() -> Payload,
+    ) -> Result<Head, Error> {
         let now = (self.clock)()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Clock)?;
-        let batch = Batch {
-            time_ms: u64::try_from(now.as_millis()).map_err(|_| Error::Clock)?,
-            facts: facts.iter().map(WireFact::from_fact).collect(),
+        let time_ms = u64::try_from(now.as_millis()).map_err(|_| Error::Clock)?;
+        // Encode again only on a refused write. Avoid cloning every encoded body.
+        let batch = || Batch {
+            expected,
+            time_ms,
+            payload: payload(),
         };
         let mut retried = false;
         loop {
-            let written = self.write(batch.clone()).await?;
+            let written = self.write(batch()).await?;
             let forward = match written {
                 Ok(Applied::Head(head)) => return Ok(head),
+                Ok(Applied::HeadChanged(actual)) => return Err(Error::HeadChanged { actual }),
                 Ok(Applied::Rejected(why)) => return Err(Error::Rejected(why)),
                 Ok(Applied::Nothing) => return Ok(self.head()),
                 Err(e) => {
@@ -595,11 +711,12 @@ impl RaftJournal {
         let cut_off = async {
             loop {
                 tokio::time::sleep(self.lease / 2).await;
-                let status = self.status();
-                let acked = status
-                    .last_quorum_ack
-                    .is_some_and(|at| at.elapsed() < self.lease * 2);
-                if leading && (status.role != Role::Leader || !acked) {
+                // A sole voter has quorum without a peer heartbeat. Reuse
+                // the lease check and avoid constructing peer maps on writes.
+                if leading
+                    && self
+                        .metrics(|m| status::remaining(m, self.lease.saturating_mul(2)).is_zero())
+                {
                     return;
                 }
             }
@@ -627,24 +744,30 @@ impl RaftJournal {
         self.state.head()
     }
 
-    /// The records this node applied after `seq`, read in batches so that applying never
-    /// waits long. To read new records as they commit, use [`follow`](Self::follow).
+    /// Capture this node's applied head and read the records after `seq` up
+    /// to that head. Later appends are excluded. Each step reads synchronously
+    /// without holding the state lock during decoding.
+    ///
+    /// Call [`catch_up`](Self::catch_up) first if you need a quorum barrier.
+    /// Use [`follow`](Self::follow) to keep reading past the captured head.
     ///
     /// # Errors
     ///
-    /// [`Error::OutOfRange`] when `seq` is beyond this node's head, [`Error::Io`],
-    /// [`Error::Broken`].
+    /// [`Error::OutOfRange`] beyond the local head, [`Error::Io`] on a read
+    /// failure or [`Error::Broken`] if the journal changed. An item error
+    /// terminates the iterator.
+    pub fn replay_after(&self, seq: u64) -> Result<Replay, Error> {
+        Replay::capture(&self.state, seq)
+    }
+
+    /// Collect [`replay_after`](Self::replay_after) into memory. For long
+    /// histories, iterate the replay directly to bound memory use.
+    ///
+    /// # Errors
+    ///
+    /// As [`replay_after`](Self::replay_after).
     pub fn records_after(&self, seq: u64) -> Result<Vec<Record>, Error> {
-        let mut records: Vec<Record> = Vec::new();
-        loop {
-            let after = records.last().map_or(seq, Record::seq);
-            let batch = self.state.records_after(after, READ_BATCH)?;
-            let done = batch.len() < READ_BATCH;
-            records.extend(batch);
-            if done {
-                return Ok(records);
-            }
-        }
+        self.replay_after(seq)?.collect()
     }
 
     /// Reads record `seq` from this node's journal.
@@ -653,7 +776,12 @@ impl RaftJournal {
     ///
     /// [`Error::OutOfRange`] beyond this node's head, else as [`Journal::record`](crate::Journal::record).
     pub fn record(&self, seq: u64) -> Result<Record, Error> {
-        self.state.with_journal(|journal| journal.record(seq))?
+        let head = self.head().seq;
+        let missing = Error::OutOfRange { seq, head };
+        if seq == 0 || seq > head {
+            return Err(missing);
+        }
+        self.replay_after(seq - 1)?.next().unwrap_or(Err(missing))
     }
 
     /// Checks a head published earlier against this node's journal, as
@@ -664,6 +792,18 @@ impl RaftJournal {
     /// As [`Journal::check`](crate::Journal::check).
     pub fn check(&self, head: &Head) -> Result<(), Error> {
         self.state.with_journal(|journal| journal.check(head))?
+    }
+
+    /// Sample the bytes required for a full replication snapshot, without
+    /// reading records or triggering a snapshot. Check a leader's sample
+    /// against your transport limit with [`SnapshotSize::fits_in`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if the local state or its metadata is unavailable.
+    pub fn snapshot_size(&self) -> Result<SnapshotSize, Error> {
+        let vote = self.metrics(|m| m.vote);
+        Ok(self.state.snapshot_size(vote)?)
     }
 
     /// Stores `state`, your fold of every record up to `seq`, as this node's snapshot; the
@@ -714,49 +854,7 @@ impl RaftJournal {
     /// # Ok(()) }
     /// ```
     pub fn follow(&self, seq: u64) -> impl Stream<Item = Result<Record, Error>> + Send + 'static {
-        struct Follow {
-            state: StateMachine,
-            tip: tokio::sync::watch::Receiver<store::Tip>,
-            after: u64,
-            ready: VecDeque<Record>,
-            done: bool,
-        }
-        let follow = Follow {
-            tip: self.state.tip(),
-            state: self.state.clone(),
-            after: seq,
-            ready: VecDeque::new(),
-            done: false,
-        };
-        futures_util::stream::unfold(follow, |mut f| async move {
-            loop {
-                if f.done {
-                    return None;
-                }
-                if let Some(record) = f.ready.pop_front() {
-                    f.after = record.seq();
-                    return Some((Ok(record), f));
-                }
-                // Mark the tip seen before reading: a record applied meanwhile wakes us.
-                let tip = *f.tip.borrow_and_update();
-                if f.after < tip.head.seq {
-                    match f.state.records_after(f.after, READ_BATCH) {
-                        Ok(batch) if !batch.is_empty() => {
-                            f.ready.extend(batch);
-                            continue;
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            f.done = true;
-                            return Some((Err(e), f));
-                        }
-                    }
-                }
-                if tip.closed || f.tip.changed().await.is_err() {
-                    return None;
-                }
-            }
-        })
+        replay::follow(self.state.clone(), seq)
     }
 
     /// Waits until this node has applied everything its group committed before the call,
@@ -822,11 +920,11 @@ impl RaftJournal {
         &self,
         items: impl IntoIterator<Item = (Owed, Outcome)>,
     ) -> Result<Head, Error> {
-        let items: Vec<(Owed, Outcome)> = items.into_iter().collect();
-        let facts = self
-            .state
-            .with_journal(|journal| journal.settlements(items.clone()))??;
-        self.propose(&facts).await
+        let items: Vec<_> = items.into_iter().map(ledger::Settlement::from).collect();
+        self.state
+            .with_journal(|journal| journal.ledger_ref().validate(&items))??;
+        self.propose(None, || Payload::Settlements(items.clone()))
+            .await
     }
 
     /// Settles one owed delivery.
@@ -840,8 +938,14 @@ impl RaftJournal {
 
     /// Handles a message another node sent through its [`Transport`], and returns the
     /// answer to send back. Malformed input gets an error answer.
-    pub async fn handle(&self, message: &[u8]) -> Vec<u8> {
-        let response = match Request::decode(message) {
+    /// Pass an owned `Vec<u8>` to avoid copying an incoming snapshot. A
+    /// borrowed byte slice also works. Authenticate and bound the message first.
+    pub async fn handle<'a>(
+        &self,
+        message: impl Into<std::borrow::Cow<'a, [u8]>> + Send,
+    ) -> Vec<u8> {
+        let message = message.into();
+        let response = match Request::decode(&message) {
             Err(e) => Response::Error(e),
             Ok(Request::Append(rpc)) => match self.raft.append_entries(rpc).await {
                 Ok(result) => Response::Append(result.into()),
@@ -857,20 +961,21 @@ impl RaftJournal {
                     Err(e) => Response::Error(e.to_string()),
                 }
             }
-            Ok(Request::Snapshot { vote, meta, data }) => match Request::snapshot_data(&data) {
-                Err(e) => Response::Error(e),
-                Ok(data) => {
-                    let snapshot =
-                        openraft::alias::SnapshotOf::<TypeConfig, std::io::Cursor<Vec<u8>>> {
-                            meta,
-                            snapshot: std::io::Cursor::new(data),
-                        };
-                    match self.raft.install_full_snapshot(vote, snapshot).await {
-                        Ok(result) => Response::Snapshot(result),
-                        Err(e) => Response::Error(e.to_string()),
-                    }
+            Ok(Request::Snapshot {
+                vote,
+                meta,
+                len,
+                head,
+            }) => {
+                let snapshot = openraft::alias::SnapshotOf::<TypeConfig, store::Image> {
+                    meta,
+                    snapshot: store::Image::received_message(message.into_owned(), len, head),
+                };
+                match self.raft.install_full_snapshot(vote, snapshot).await {
+                    Ok(result) => Response::Snapshot(result),
+                    Err(e) => Response::Error(e.to_string()),
                 }
-            },
+            }
         };
         wire::encode(&response)
     }
@@ -879,22 +984,12 @@ impl RaftJournal {
     ///
     /// # Errors
     ///
-    /// [`Error::Raft`] when the node's tasks did not stop cleanly.
+    /// [`Error::Raft`] when the Raft core task did not stop cleanly.
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.state.close();
-        self.raft.shutdown().await.map_err(raft_error)
+        self.raft.try_shutdown().await.map_err(raft_error)
     }
 }
-
-impl crate::Journal {
-    /// The outcome facts that settle `items` (see [`ledger::Ledger::settlements`]).
-    pub(crate) fn settlements(&self, items: Vec<(Owed, Outcome)>) -> Result<Vec<Fact>, Error> {
-        self.ledger_ref().settlements(items)
-    }
-}
-
-/// Records read under the journal lock at a time.
-const READ_BATCH: usize = 256;
 
 impl Drop for RaftJournal {
     fn drop(&mut self) {
@@ -950,3 +1045,38 @@ fn _assert_send(node: &RaftJournal) -> impl Send + '_ {
 
 #[allow(dead_code)]
 type _Ledger = ledger::Ledger;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replicated_json_is_checked_again_before_application() {
+        let mut wire = WireFact::from_fact(&Fact::new("k", b"[1,\n2]".to_vec()));
+        wire.json = true;
+        assert!(matches!(wire.into_fact(), Err(Error::Rejected(_))));
+    }
+
+    #[test]
+    fn guarded_batches_cannot_be_read_as_unconditional_writes() {
+        #[derive(Deserialize)]
+        struct Legacy {
+            #[serde(rename = "facts")]
+            _facts: Vec<WireFact>,
+        }
+        let missing_id =
+            br#"{"time_ms":0,"settlements":[{"seq":1,"to":"out","outcome":"Delivered"}]}"#;
+        assert!(serde_json::from_slice::<Batch>(missing_id).is_err());
+        let old = br#"{"time_ms":0,"facts":[]}"#;
+        let mut batch: Batch = serde_json::from_slice(old).unwrap();
+        assert_eq!(batch.expected, None);
+        batch.payload = Payload::Entries(Vec::new());
+        batch.expected = Some(Head::EMPTY);
+        let encoded = serde_json::to_vec(&batch).unwrap();
+        assert!(serde_json::from_slice::<Legacy>(&encoded).is_err());
+        assert_eq!(
+            serde_json::from_slice::<Batch>(&encoded).unwrap().expected,
+            batch.expected
+        );
+    }
+}

@@ -21,7 +21,7 @@ use std::{
 
 use factlog::{Error, Fact, object::ObjectJournal};
 use faulty::{Faults, Faulty};
-use object_store::ObjectStore;
+use object_store::{ObjectStore, ObjectStoreExt};
 
 const WRITERS: u64 = 3;
 const STEPS: u64 = 40;
@@ -143,6 +143,63 @@ async fn writer(id: u64, seed: u64, store: Arc<dyn ObjectStore>, outcome: Rc<Ref
     }
 }
 
+async fn compare_serial(store: &dyn ObjectStore, journal: &ObjectJournal, seed: u64) {
+    // A separate serial pass over the original segments skips both chunk
+    // selection and prefetch, so a scheduling mistake cannot hide in replay.
+    let segments = object_store::path::Path::from(format!("{PREFIX}/segments"));
+    let mut pieces: Vec<_> = futures_util::TryStreamExt::try_collect(store.list(Some(&segments)))
+        .await
+        .unwrap();
+    pieces.sort_by(|a, b| a.location.cmp(&b.location));
+    let mut serial = Vec::new();
+    let mut starts = Vec::new();
+    for part in pieces {
+        if part.size > 0 {
+            starts.push(serial.len());
+        }
+        serial.extend_from_slice(
+            &store
+                .get(&part.location)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap(),
+        );
+    }
+    let verified = factlog::verify(&serial[..]).unwrap();
+    assert_eq!(verified.head, journal.head(), "seed {seed}");
+    assert_eq!(verified.signed_head, journal.signed_head(), "seed {seed}");
+    assert_eq!(verified.owed, journal.owed(), "seed {seed}");
+
+    // Break a seed-selected segment and the next one, if present. Preserve
+    // batch boundaries so the earlier prefix still ends with a signature.
+    if starts.is_empty() {
+        return;
+    }
+    let index = usize::try_from(seed % starts.len() as u64).unwrap();
+    let first = starts[index];
+    let last = starts.get(index + 1).copied().unwrap_or(serial.len());
+    serial[first] = b'!';
+    if last < serial.len() {
+        serial[last] = b'!';
+    }
+    let expected = factlog::verify(&serial[..]).unwrap_err();
+    let damaged = Arc::new(object_store::memory::InMemory::new());
+    for (number, part) in [
+        (1, &serial[..first]),
+        (2, &serial[first..last]),
+        (3, &serial[last..]),
+    ] {
+        let path = object_store::path::Path::from(format!("{PREFIX}/segments/{number:020}.jsonl"));
+        damaged.put(&path, part.to_vec().into()).await.unwrap();
+    }
+    let failure = ObjectJournal::open_read_only(damaged, PREFIX)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.to_string(), expected.to_string(), "seed {seed}");
+}
+
 fn run(seed: u64) -> Outcome {
     let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
     let faults = Faults {
@@ -188,6 +245,7 @@ fn run(seed: u64) -> Outcome {
             0,
             "seed {seed}: every segment is signed"
         );
+        compare_serial(store.as_ref(), &journal, seed).await;
         let chunk_dir = object_store::path::Path::from(format!("{PREFIX}/chunks"));
         let chunks: Vec<_> = futures_util::TryStreamExt::try_collect(store.list(Some(&chunk_dir)))
             .await

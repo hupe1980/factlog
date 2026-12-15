@@ -5,15 +5,27 @@ weight = 90
 +++
 
 ```sh
-cargo install factlog
+cargo install factlog --version 0.5.0 --locked
 ```
+
+## How do I verify a backup?
+
+Compare the stopped copy with a head saved independently of the writer.
+For a signed journal, supply the trusted public key.
+
+```sh
+factlog verify data/journal --exact-head "$PUBLISHED_HEAD" --key "$PUBLIC_KEY"
+```
+
+Omit `--key` for unsigned journals. Use `--head` instead of `--exact-head`
+when later appends are allowed.
 
 ## Commands
 
 ```text
-factlog verify <JOURNAL> [--head <SEQ:DIGEST>] [--key <PUBLIC KEY>]...
-factlog head <JOURNAL> [--key <PUBLIC KEY>]...
-factlog owed <JOURNAL> [--key <PUBLIC KEY>]...
+factlog verify <JOURNAL> [--json] [OPTIONS]
+factlog head <JOURNAL> [OPTIONS]
+factlog owed <JOURNAL> [OPTIONS]
 factlog keygen
 factlog pubkey < <KEY FILE>
 ```
@@ -28,25 +40,54 @@ factlog pubkey < <KEY FILE>
 | `keygen` | Prints a new signing key. Keep it secret. |
 | `pubkey` | Prints the public key of the signing key on standard input. |
 
-`--key` trusts signatures by that public key (repeat it for several); the journal then
-ends at the last trusted signature, and records after it are not read. Without `--key`
-every signature is still checked, and `verify` names the signers so you can judge them.
+## Verification options
+
+All three readers apply the requested checks before printing records, heads
+or deliveries. Use one anchor per command.
+
+| Option | Requirement |
+|---|---|
+| `--head SEQ:DIGEST` | The accepted history contains this head. Later appends are allowed. |
+| `--exact-head SEQ:DIGEST` | The complete input ends at this head. Implies `--strict`. |
+| `--strict` | No torn final line or, with trusted keys, unsigned tail. |
+| `--key PUBLIC_KEY` | Require a valid signature. Repeat to allow additional signers. |
+
+
+Without strict mode a torn final line is ignored. With keys, every signer must
+be allowed and the accepted prefix ends at the last trusted signature.
+Without keys, unsigned records are allowed and signatures are still checked.
+
+In Rust, use `Verifier::new().trust(key).require_signature().exact_head(head).verify(reader)`.
+Use `.head(head)` for a growing journal.
+
+## Automation
+
+```sh
+factlog verify - --json --strict --key "$PUBLIC_KEY" --head "$PUBLISHED_HEAD" < journal.jsonl
+```
+
+For a parsed command, `--json` writes one newline-terminated object to stdout.
+Version 1 includes `version`, `verdict` (`pass`, `fail`, `error`), `reason`,
+`accepted_head`, `signed_head`, `trusted_signature`, `unsigned_records` and
+`dropped_bytes`. Heads use `seq:digest`. Unavailable heads and counts are null.
+A failed check has no accepted head. Only a successful keyed check can report
+`trusted_signature: true`. Reasons are `ok`, `unsigned`, `incomplete`, `untrusted`,
+`broken`, `truncated`, `forked`, `extended` and `io`. A valid extension fails only an exact check. Reports omit paths, record contents and
+keys. Usage errors go to stderr. Check the exit code even if output is incomplete.
 
 | Exit code | Means |
 |---|---|
-| 0 | intact (and holds the published head) |
-| 1 | broken, truncated or forked: do not fold or extend it |
+| 0 | accepted prefix or complete input, as requested |
+| 1 | integrity, signature, completeness or published-head check failed |
 | 2 | usage or I/O error |
 
-```console
-$ factlog verify data/journal --head 1:68e2f0ba… --key 2152f8d1…
-ok: 6 records, head 6:4596cc45…
-ok: holds the published head 1:68e2f0ba…
-ok: signed by a trusted key up to 6:4596cc45…
-signer: 2152f8d1…
+To export outstanding deliveries from a validated backup, run
+
+```sh
+factlog owed data/journal --exact-head "$PUBLISHED_HEAD" --key "$PUBLIC_KEY"
 ```
 
-Output never contains raw control characters from a journal or a path.
+`pubkey` accepts a 64-digit hexadecimal secret with an optional LF or CRLF.
 
 ## Without factlog
 

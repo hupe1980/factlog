@@ -1,63 +1,57 @@
 +++
 title = "FAQ"
-description = "When to use factlog and when not to; how it compares with databases, message brokers, event-store servers and Merkle-tree transparency logs."
+description = "When to use factlog, how to verify backups, what signatures prove and how to combine a Rust audit log with a database or message broker."
 weight = 120
 +++
 
 ## When should I use factlog?
 
-When a service makes decisions that must be provable later: grants, prices, approvals,
-interventions, settlements. factlog keeps them as an embedded, append-only record that
-your service folds into state and that anyone can verify, with failover when you need it.
+Use factlog when you need to reconstruct decisions and verify their history
+independently. The Rust library embeds in your service. Choose a file, an
+object-store prefix or a Raft group.
 
-## When should I not?
+## Can I detect a rewritten journal?
 
-- You need ad-hoc queries over history: fold the journal into a database and query that.
-- You need many independent writers appending at once: factlog has one writer per
-  journal; use one journal per writer or per aggregate.
-- You need to delete or rewrite records: a journal never forgets. Keep personal data in
-  the [spool](@/docs/personal-data.md).
+A broken link exposes a changed record. Someone with write access could
+recompute the links or remove a suffix. Keep a head outside the writer and
+[verify it](@/docs/cli.md) to detect changes through that record. Use
+[signatures](@/docs/signing.md) to authenticate the writer.
 
-## How is it different from a database table?
+## Can I verify a backup while the live journal grows?
 
-A table is mutable: anyone with write access can change a row, and nothing shows it.
-A journal is append-only and chained, so a change before the last record breaks the
-chain, and a published head catches cuts. Many services use both: the journal is the
-record, the table is a fold of it.
+Yes. Save the head at the backup boundary. Use `--exact-head` on the backup
+and `--head` on the live journal to allow later appends.
 
-## From a message broker or stream?
+## Can I query the journal like a database?
 
-Brokers move messages between services; they are not built as evidence, and a consumer
-cannot verify that a stream was not altered. factlog is the record of what your service
-decided; [owed deliveries](@/docs/deliveries.md) hand facts to a broker or an API at least
-once.
+The journal supports ordered replay and lookup by sequence. For ad hoc
+queries, apply the records to a database and save your last applied head.
 
-## From an event-store server?
+## Can I publish to a message broker?
 
-Event-store servers are databases you operate, query and scale. factlog is a library
-inside your service with no server to run: a file, a bucket prefix, or a Raft group of
-your own instances. It focuses on verifiability: a byte-exact format, a hash chain anyone
-can check, and signatures.
+Yes. Record an [owed delivery](@/docs/deliveries.md) in the same append.
+Send it to the broker and settle it after acknowledgement. The receiver
+should deduplicate retries by delivery ID.
 
-## From a Merkle-tree transparency log?
+## Can several writers append at once?
 
-Merkle-tree logs are built for very large public logs: they prove that one entry is
-included, or that one version extends another, without downloading everything. factlog
-uses a plain hash chain, sized for one service's decisions, that a `sha256sum` and `jq`
-can check end to end.
+Each journal has one active writer. Route concurrent requests to it or use
+separate journals when the histories can be ordered independently.
 
-## Why JSON Lines?
+## Can I delete personal data?
 
-Because `jq`, `grep` and `sha256sum` should be enough to audit a journal. The digest
-covers the stored bytes, so readers never need a canonical JSON encoder; factlog still
-accepts exactly one encoding per record, so every reader agrees on what a line says.
+Keep it in the [spool](@/docs/personal-data.md) and store only a salted
+reference in the journal. Removing the spool entry preserves the chain.
+Account for backups and other copies separately.
 
-## Can I change the format?
+## Why JSON Lines and a hash chain?
 
-Version 1 is fixed by its [specification](@/docs/format.md) and test vectors. A format
-change is a new version and a new major version of the crate.
+Standard tools can inspect each record and hash its exact stored bytes.
+Full verification reads the history in order. A Merkle tree may suit workloads
+that need compact inclusion proofs for individual records.
 
-## Which Rust version, which platforms?
+## Which versions are supported?
 
-Rust 1.89 or newer, on Linux, macOS and Windows. Owner-only file permissions apply
-on Unix.
+Use Rust 1.89 or newer on Linux, macOS or Windows. factlog creates owner-only
+files on Unix. The [version 1 format](@/docs/format.md) is fixed by test vectors.
+A format change requires a new major version of the crate.

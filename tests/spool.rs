@@ -141,3 +141,40 @@ fn everything_factlog_creates_is_owner_only() {
         assert_eq!(mode(f.clone()), 0o600, "{}", f.display());
     }
 }
+
+#[test]
+fn recovery_preserves_unrelated_temporary_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(filled(dir.path(), 1));
+    let spool = dir.path().join("spool");
+    std::fs::create_dir_all(&spool).unwrap();
+    let keep = [
+        ".tmp-",
+        ".tmp-work",
+        ".tmp-0123456789abcde",
+        ".tmp-0123456789abcdef0",
+        ".tmp-0123456789ABCDE0",
+        ".tmp-0123456789abcdeg",
+    ];
+    for name in keep {
+        std::fs::write(spool.join(name), b"keep").unwrap();
+    }
+    let stale = spool.join(".tmp-1234567890abcdef");
+    std::fs::write(&stale, b"stale").unwrap();
+    let folder = spool.join(".tmp-aaaaaaaaaaaaaaaa");
+    std::fs::create_dir(&folder).unwrap();
+    #[cfg(unix)]
+    let link = spool.join(".tmp-bbbbbbbbbbbbbbbb");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&stale, &link).unwrap();
+    drop(Journal::open_read_only(dir.path()).unwrap());
+    assert!(stale.is_file());
+    drop(Journal::open(dir.path()).unwrap());
+    assert!(!stale.exists());
+    assert!(folder.is_dir());
+    #[cfg(unix)]
+    assert!(link.is_symlink());
+    for name in keep {
+        assert_eq!(std::fs::read(spool.join(name)).unwrap(), b"keep");
+    }
+}

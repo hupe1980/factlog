@@ -18,6 +18,10 @@ use object_store::{
 /// What goes wrong, in per mille, and when.
 #[derive(Debug, Clone, Default)]
 pub struct Faults {
+    /// Fixed delay per GET and PUT in the maintenance timing trial.
+    pub latency: std::time::Duration,
+    /// Return a mismatched full-body response for read verification tests.
+    pub bad_get: Option<&'static str>,
     /// A put fails without being applied.
     pub put_lost: u32,
     /// A put is applied, then reports an error: an unknown outcome.
@@ -38,6 +42,7 @@ pub struct Faults {
 
 pub struct Faulty {
     inner: InMemory,
+    third_read: tokio::sync::Notify,
     state: Mutex<(u64, Faults)>,
     gets: std::sync::atomic::AtomicU64,
 }
@@ -46,6 +51,7 @@ impl Faulty {
     pub fn new(seed: u64, faults: Faults) -> Arc<Faulty> {
         Arc::new(Faulty {
             inner: InMemory::new(),
+            third_read: tokio::sync::Notify::new(),
             state: Mutex::new((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, faults)),
             gets: std::sync::atomic::AtomicU64::new(0),
         })
@@ -118,6 +124,9 @@ impl ObjectStore for Faulty {
     ) -> Result<PutResult> {
         self.stall().await;
         let faults = self.faults();
+        if !faults.latency.is_zero() {
+            tokio::time::sleep(faults.latency).await;
+        }
         if faults.refuse_creates && opts.mode == PutMode::Create {
             return Err(object_store::Error::AlreadyExists {
                 path: location.to_string(),
@@ -158,11 +167,53 @@ impl ObjectStore for Faulty {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         self.gets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let latency = self.faults().latency;
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
+        if matches!(self.faults().bad_get, Some("stall" | "large"))
+            && location.as_ref().ends_with("00000000000000000001.jsonl")
+        {
+            std::future::pending::<()>().await;
+        }
         self.stall().await;
         if self.roll() < self.faults().read_fails {
             return Err(Self::generic("failed get"));
         }
-        self.inner.get_opts(location, options).await
+        let mut got = self.inner.get_opts(location, options).await?;
+        if self.faults().bad_get == Some("reverse") {
+            if location.as_ref().ends_with("00000000000000000002.jsonl") {
+                self.third_read.notified().await;
+            }
+            if location.as_ref().ends_with("00000000000000000003.jsonl") {
+                self.third_read.notify_one();
+            }
+        }
+        match self.faults().bad_get {
+            Some("size") => got.meta.size += 1,
+            Some("range") => got.range.start += 1,
+            Some("short" | "long") => {
+                let mut bytes = self
+                    .inner
+                    .get_opts(location, GetOptions::default())
+                    .await?
+                    .bytes()
+                    .await?
+                    .to_vec();
+                if self.faults().bad_get == Some("short") {
+                    bytes.pop();
+                } else {
+                    bytes.push(1);
+                }
+                let mut response = got;
+                response.payload = object_store::GetResultPayload::Stream(Box::pin(
+                    futures_util::stream::once(async move { Ok(bytes.into()) }),
+                ));
+                return Ok(response);
+            }
+            _ => {}
+        }
+        Ok(got)
     }
 
     fn delete_stream(
@@ -178,7 +229,15 @@ impl ObjectStore for Faulty {
                 Err(Self::generic("failed list"))
             }));
         }
-        self.inner.list(prefix)
+        let list = self.inner.list(prefix);
+        if self.faults().bad_get == Some("large") {
+            use futures_util::TryStreamExt;
+            return Box::pin(list.map_ok(|mut meta| {
+                meta.size = factlog::MAX_SEGMENT_BYTES as u64;
+                meta
+            }));
+        }
+        list
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {

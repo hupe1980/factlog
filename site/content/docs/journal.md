@@ -9,16 +9,16 @@ weight = 30
 ```rust
 use factlog::Journal;
 
-let journal = Journal::create("data/journal")?;           // new; fails if one exists
-let journal = Journal::open("data/journal")?;             // existing; fails if missing
-let reader = Journal::open_read_only("data/journal")?;    // beside a writer, no lock
-let journal = Journal::options().create(true).open("data/journal")?;
+let writer = Journal::options().create(true).open("data/journal")?;
+let reader = Journal::open_read_only("data/journal")?;
 ```
 
-Opening **verifies the whole chain**. A journal whose chain breaks refuses to open and
-names the first broken record, so you never fold a history that was changed. One writer
-holds the directory's lock until it is dropped; any number of read-only handles can read
-beside it. A read-only open needs no signing key.
+`Journal::create` requires a new journal. `Journal::open` requires an existing
+one. The options above support either case. One writer holds the directory
+lock. Read-only handles can open alongside it.
+
+Opening checks the chain. Compare a separately saved head to detect a rollback
+or a rewritten history with recomputed hashes.
 
 ## Open a copy
 
@@ -52,6 +52,29 @@ let head = journal.append_all([
 - A batch is one write and one `fsync`: batch what you decide together.
 - Kinds are 1 to 128 bytes of `A-Z a-z 0-9 . _ : / -`. Bodies are up to 8 MiB.
 - Kinds starting with `factlog.` are reserved for records factlog writes itself.
+
+## Preserve encoded JSON
+
+Use `Fact::raw_json` for a single encoded value. It preserves member order,
+escapes, interior whitespace and numeric spelling. The body stays readable
+inline. This example keeps the two decimal places.
+
+```rust
+let value = br#"{ "amount": 1.00 }"#;
+let fact = Fact::raw_json("event", value.as_slice())?;
+let before = journal.head();
+journal.append(fact)?;
+assert_eq!(journal.record(before.seq + 1)?.body(), value);
+```
+
+Remembering the starting position also works when signing adds a signature
+record at the end of the append.
+
+A raw JSON value must be valid UTF-8 with no surrounding whitespace or
+literal line feed. Escaped newlines inside strings are fine. Use `Fact::json`
+to serialize a Rust value. Use `Fact::new` when preserving arbitrary bytes,
+including an original line terminator. All body limits refer to the bytes
+returned by `Record::body()`.
 
 ## Read
 
@@ -112,6 +135,14 @@ every flush is `F_FULLFSYNC`; 200-byte bodies):
 
 Every append waits for the disk, so the batch size decides throughput. Opening reads the
 whole file and keeps 16 bytes per record in memory: tens of millions of records fit.
+
+## Recovery files
+
+Use a dedicated directory for each journal and its spool. Writer recovery
+removes stale regular files named `.tmp-` followed by exactly 16 lowercase
+hexadecimal digits from managed locations. Keep that namespace free.
+Read-only opens leave them alone. A name collision during creation leaves
+the pre-existing file in place. Restrict write access to the journal owner.
 
 ## Limits
 

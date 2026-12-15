@@ -13,9 +13,9 @@ use crate::{
 
 /// What a service decided: a kind and the bytes of the body.
 ///
-/// factlog never interprets the body. A body appended with [`Fact::json`] is stored as JSON
-/// in place, so `jq` reads it; any other body is stored as base64. Reading returns the
-/// same bytes either way.
+/// [`Fact::json`] serializes a value. [`Fact::raw_json`] preserves an encoded JSON
+/// value. Both store it inline. [`Fact::new`] stores opaque bytes as base64.
+/// Reading returns the same body bytes in every case.
 ///
 /// ```
 /// # use factlog::Fact;
@@ -66,14 +66,32 @@ impl Fact {
     ///
     /// # Errors
     ///
-    /// [`Error::Json`] when `value` cannot be serialized.
+    /// [`Error::Json`] when `value` cannot be serialized as one single-line value,
+    /// or [`Error::TooLarge`] above [`MAX_BODY_BYTES`].
     pub fn json(kind: impl Into<String>, value: &impl Serialize) -> Result<Fact, Error> {
+        Self::raw_json(kind, serde_json::to_vec(value).map_err(Error::Json)?)
+    }
+
+    /// Store one already encoded UTF-8 JSON value without reformatting it.
+    /// Use [`Fact::new`] for opaque bytes including a JSONL line terminator.
+    ///
+    /// ```
+    /// let body = br#"{ "amount": 1.00 }"#;
+    /// let fact = factlog::Fact::raw_json("event", body.as_slice())?;
+    /// assert_eq!(fact.body(), body);
+    /// # Ok::<(), factlog::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TooLarge`] above [`MAX_BODY_BYTES`]. [`Error::Json`] for invalid
+    /// JSON, invalid UTF-8, outer whitespace or a literal line feed.
+    pub fn raw_json(kind: impl Into<String>, body: impl Into<Vec<u8>>) -> Result<Fact, Error> {
+        let body = body.into();
+        check_json(&body)?;
         Ok(Fact {
-            kind: kind.into(),
-            body: serde_json::to_vec(value).map_err(Error::Json)?,
             json: true,
-            owes: Vec::new(),
-            settles: None,
+            ..Self::new(kind, body)
         })
     }
 
@@ -97,14 +115,17 @@ impl Fact {
         json: bool,
         owes: Vec<String>,
         settles: Option<(u64, String)>,
-    ) -> Fact {
-        Fact {
+    ) -> Result<Fact, Error> {
+        if json {
+            check_json(&body)?;
+        }
+        Ok(Fact {
             kind,
             body,
             json,
             owes,
             settles,
-        }
+        })
     }
 
     /// A signature record; only the journal writes these, after checking its facts.
@@ -453,14 +474,17 @@ pub(crate) fn parse(line: &[u8]) -> Result<Parsed, Reason> {
         if encoded.len() > base64::encoded_len(MAX_BODY_BYTES, true).unwrap_or(0) {
             return Err(Reason::Body);
         }
-        (BASE64.decode(encoded).map_err(|_| Reason::Body)?, false)
+        // The last quantum can encode up to three bytes at the same width.
+        let decoded = BASE64.decode(encoded).map_err(|_| Reason::Body)?;
+        if decoded.len() > MAX_BODY_BYTES {
+            return Err(Reason::Body);
+        }
+        (decoded, false)
     } else if let Some(rest) = rest.strip_prefix(b",\"json\":") {
         let value = rest
             .strip_suffix(b"}")
             .ok_or(Reason::Malformed("} after the json"))?;
-        if !valid_json(value) {
-            return Err(Reason::Json);
-        }
+        check_json(value).map_err(|_| Reason::Json)?;
         (value.to_vec(), true)
     } else {
         return Err(Reason::Malformed(",\"body\": or ,\"json\":"));
@@ -503,12 +527,26 @@ fn owes(c: &mut Cursor<'_>) -> Result<Vec<String>, Reason> {
 }
 
 /// Exactly one JSON value, without surrounding whitespace, within the body limit.
-fn valid_json(value: &[u8]) -> bool {
-    let is_space = |b: &u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
-    value.len() <= MAX_BODY_BYTES
-        && value.first().is_some_and(|b| !is_space(b))
-        && value.last().is_some_and(|b| !is_space(b))
-        && serde_json::from_slice::<serde::de::IgnoredAny>(value).is_ok()
+fn check_json(value: &[u8]) -> Result<(), Error> {
+    use serde::de::{Error as _, IgnoredAny};
+
+    if value.len() > MAX_BODY_BYTES {
+        return Err(Error::TooLarge {
+            size: value.len(),
+            limit: MAX_BODY_BYTES,
+        });
+    }
+    let invalid = |message| Error::Json(serde_json::Error::custom(message));
+    if value.first().is_some_and(u8::is_ascii_whitespace)
+        || value.last().is_some_and(u8::is_ascii_whitespace)
+        || memchr::memchr(b'\n', value).is_some()
+    {
+        return Err(invalid("expected a single line without outer whitespace"));
+    }
+    // IgnoredAny skips strings without decoding their contents.
+    let text = std::str::from_utf8(value).map_err(|_| invalid("expected UTF-8"))?;
+    serde_json::from_str::<IgnoredAny>(text).map_err(Error::Json)?;
+    Ok(())
 }
 
 #[cfg(test)]

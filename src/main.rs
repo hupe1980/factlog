@@ -3,123 +3,145 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    ffi::{OsStr, OsString},
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::Path,
     process::ExitCode,
 };
 
-use factlog::{Error, Head, SigningKey, Verified, Verifier};
+use factlog::{Error, Head, Reason, SigningKey, Verified, Verifier};
 
 const USAGE: &str = "\
-usage: factlog verify <JOURNAL> [--head <SEQ:DIGEST>] [--key <PUBLIC KEY>]...
-       factlog head <JOURNAL> [--key <PUBLIC KEY>]...
-       factlog owed <JOURNAL> [--key <PUBLIC KEY>]...
+usage: factlog verify <JOURNAL> [--strict] [--json] [OPTIONS]
+       factlog head <JOURNAL> [--strict] [OPTIONS]
+       factlog owed <JOURNAL> [--strict] [OPTIONS]
        factlog keygen
        factlog pubkey < <KEY FILE>
 
 JOURNAL is a journal directory, its journal.jsonl, or - for stdin.
 
-verify  checks every link of the chain and every signature; with --head, that the
-        journal still holds the published head (not truncated, not forked)
-head    prints the head as <seq>:<digest>, to publish it
-owed    lists the deliveries still owed, oldest first: seq, destination, kind, id
-keygen  prints a new signing key (keep it secret: factlog keygen > journal.key)
-pubkey  prints the public key of the signing key on stdin, for readers to trust
+verify  validate complete records and signatures, optionally against one published head
+head    print the accepted head as <seq>:<digest>
+owed    list outstanding deliveries by sequence, destination, kind and ID
+keygen  print a new secret signing key
+pubkey  print the public key for the signing key on stdin
 
---key   trust signatures by this public key (repeat for several); the journal then
-        ends at the last trusted signature, and records after it are not read.
-        Without --key every signature is still checked; verify names the signers
+--head <SEQ:DIGEST>        require a published head anywhere in the accepted history
+--exact-head <SEQ:DIGEST>  require that final head and complete input
+--strict  reject incomplete lines and, with --key, unsigned suffixes
+--json    emit one versioned verification report
+--key <PUBLIC KEY>  require a signature and accept only listed signers (repeat for several)
+          The accepted prefix ends at the last trusted signature. Without keys,
+          each signature is checked but its signer is not automatically trusted.
 
-exit codes: 0 intact, 1 broken, truncated or forked, 2 usage or I/O error";
+Exit codes are 0 for an accepted input, 1 for a failed check and 2 for usage or I/O errors.";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match args.as_slice() {
-        ["-h" | "--help"] => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
+    let mut out = io::stdout().lock();
+    match dispatch(&mut out).and_then(|code| out.flush().map(|()| code)) {
+        Ok(code) => code,
+        Err(_) => ExitCode::from(2),
+    }
+}
+
+fn dispatch(out: &mut impl Write) -> io::Result<ExitCode> {
+    let mut arguments = std::env::args_os().skip(1);
+    let command = arguments.next();
+    let rest: Vec<_> = arguments.collect();
+    match command.as_deref().and_then(OsStr::to_str) {
+        Some("-h" | "--help") if rest.is_empty() => writeln!(out, "{USAGE}")?,
+        Some("-V" | "--version") if rest.is_empty() => {
+            writeln!(out, "factlog {}", env!("CARGO_PKG_VERSION"))?;
         }
-        ["-V" | "--version"] => {
-            println!("factlog {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
-        ["keygen"] => match SigningKey::generate() {
-            Ok(key) => {
-                println!("{}", key.to_hex());
-                ExitCode::SUCCESS
-            }
-            Err(e) => fail(&e),
+        Some("keygen") if rest.is_empty() => match SigningKey::generate() {
+            Ok(key) => writeln!(out, "{}", key.to_hex())?,
+            Err(e) => return Ok(fail(&e)),
         },
-        ["pubkey"] => {
+        Some("pubkey") if rest.is_empty() => {
             let mut text = String::new();
-            let parsed = io::stdin()
+            match io::stdin()
+                .take(67)
                 .read_to_string(&mut text)
                 .map_err(Error::from)
-                .and_then(|_| text.trim().parse::<SigningKey>());
-            match parsed {
-                Ok(key) => {
-                    println!("{}", key.public_key());
-                    ExitCode::SUCCESS
-                }
-                Err(e) => fail(&e),
+                .and_then(|size| {
+                    if size > 66 {
+                        return Err(Error::Parse("signing key"));
+                    }
+                    text.strip_suffix("\r\n")
+                        .or_else(|| text.strip_suffix('\n'))
+                        .unwrap_or(&text)
+                        .parse::<SigningKey>()
+                }) {
+                Ok(key) => writeln!(out, "{}", key.public_key())?,
+                Err(e) => return Ok(fail(&e)),
             }
         }
-        [command @ ("verify" | "head" | "owed"), rest @ ..] => {
-            let show = match *command {
+        Some(cmd @ ("verify" | "head" | "owed")) => {
+            let show = match cmd {
                 "head" => Show::Head,
                 "owed" => Show::Owed,
                 _ => Show::Report,
             };
-            match Args::parse(rest, show) {
-                Ok(args) => run(&args, show),
-                Err(e) => fail(&e),
-            }
+            return match Args::parse(&rest, show) {
+                Ok(args) => run(&args, show, out),
+                Err(e) => Ok(fail(&e)),
+            };
         }
-        _ => usage(),
+        _ => return Ok(usage()),
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn usage() -> ExitCode {
-    eprintln!("{USAGE}");
+    let _ = writeln!(io::stderr(), "{USAGE}");
     ExitCode::from(2)
 }
 
 struct Args<'a> {
-    journal: &'a str,
+    journal: &'a OsStr,
+    json: bool,
     verifier: Verifier,
     head: Option<Head>,
     trusted: bool,
 }
 
 impl<'a> Args<'a> {
-    fn parse(rest: &[&'a str], show: Show) -> Result<Args<'a>, Error> {
+    fn parse(rest: &'a [OsString], show: Show) -> Result<Args<'a>, Error> {
         const USE: Error = Error::Parse("arguments (see factlog --help)");
         let mut args = Args {
-            journal: "",
+            journal: OsStr::new(""),
+            json: false,
             verifier: Verifier::new(),
             head: None,
             trusted: false,
         };
-        let mut i = 0;
-        while i < rest.len() {
-            let value = rest.get(i + 1);
-            match (rest[i], value) {
-                ("--head", Some(value)) if matches!(show, Show::Report) => {
-                    let head: Head = value.parse()?;
-                    args.verifier = args.verifier.head(head);
+        let report = matches!(show, Show::Report);
+        let mut strict = false;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            match arg.to_str() {
+                Some(flag @ ("--head" | "--exact-head")) if args.head.is_none() => {
+                    let head = iter.next().and_then(|s| s.to_str()).ok_or(USE)?.parse()?;
+                    args.verifier = if flag == "--exact-head" {
+                        args.verifier.exact_head(head)
+                    } else {
+                        args.verifier.head(head)
+                    };
                     args.head = Some(head);
-                    i += 2;
                 }
-                ("--key", Some(value)) => {
-                    args.verifier = args.verifier.trust(value.parse()?);
+                Some("--key") => {
+                    let key = iter.next().and_then(|s| s.to_str()).ok_or(USE)?.parse()?;
+                    args.verifier = args.verifier.trust(key).require_signature();
                     args.trusted = true;
-                    i += 2;
                 }
-                (path, _) if args.journal.is_empty() && !path.starts_with("--") => {
-                    args.journal = path;
-                    i += 1;
+                Some("--strict") if !strict => {
+                    strict = true;
+                    args.verifier = args.verifier.strict();
+                }
+                Some("--json") if report && !args.json => args.json = true,
+                _ if args.journal.is_empty() && !arg.as_encoded_bytes().starts_with(b"--") => {
+                    args.journal = arg;
                 }
                 _ => return Err(USE),
             }
@@ -138,32 +160,90 @@ enum Show {
     Owed,
 }
 
-fn run(args: &Args<'_>, show: Show) -> ExitCode {
+fn run(args: &Args<'_>, show: Show, out: &mut impl Write) -> io::Result<ExitCode> {
     let result = open(args.journal).and_then(|reader| args.verifier.verify(reader));
-    match result {
-        Ok(verified) => {
-            match show {
-                Show::Head => println!("{}", verified.head),
-                Show::Owed => {
-                    for owed in &verified.owed {
-                        println!(
-                            "{}\t{}\t{}\t{}",
-                            owed.seq(),
-                            owed.to(),
-                            owed.kind(),
-                            owed.id()
-                        );
-                    }
-                }
-                Show::Report => report(&verified, args.head.as_ref(), args.trusted),
-            }
-            ExitCode::SUCCESS
-        }
-        Err(e) => fail(&e),
+    if args.json {
+        return machine(out, result.as_ref(), args.trusted);
     }
+    let verified = match result {
+        Ok(v) => v,
+        Err(e) => return Ok(fail(&e)),
+    };
+    match show {
+        Show::Head => writeln!(out, "{}", verified.head)?,
+        Show::Owed => {
+            for owed in &verified.owed {
+                writeln!(
+                    out,
+                    "{}\t{}\t{}\t{}",
+                    owed.seq(),
+                    owed.to(),
+                    owed.kind(),
+                    owed.id()
+                )?;
+            }
+        }
+        Show::Report => report(out, &verified, args.head.as_ref(), args.trusted)?,
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
-fn open(journal: &str) -> Result<Box<dyn Read>, Error> {
+fn machine(
+    out: &mut impl Write,
+    result: Result<&Verified, &Error>,
+    trusted: bool,
+) -> io::Result<ExitCode> {
+    let (exit, verdict, reason) = match result {
+        Ok(_) => (0, "pass", "ok"),
+        Err(e) if !e.is_integrity() => (2, "error", "io"),
+        Err(e) => (
+            1,
+            "fail",
+            match e {
+                Error::MissingSignature { .. } => "unsigned",
+                Error::Incomplete { .. } => "incomplete",
+                Error::Truncated { .. } => "truncated",
+                Error::Extended { .. } => "extended",
+                Error::Forked { .. } => "forked",
+                Error::Broken {
+                    reason: Reason::Untrusted,
+                    ..
+                } => "untrusted",
+                _ => "broken",
+            },
+        ),
+    };
+    let counts = match result {
+        Ok(v) => Some((v.unsigned, v.dropped_bytes)),
+        Err(
+            Error::MissingSignature {
+                unsigned,
+                dropped_bytes,
+            }
+            | Error::Incomplete {
+                unsigned,
+                dropped_bytes,
+            },
+        ) => Some((*unsigned, *dropped_bytes)),
+        _ => None,
+    };
+    let accepted = result.ok();
+    let signed = accepted
+        .map(|v| v.signed_head)
+        .filter(|h| *h != Head::EMPTY);
+    let value = serde_json::json!({
+        "version":1,"verdict":verdict,"reason":reason,
+        "accepted_head":accepted.map(|v|v.head),
+        "signed_head":signed,
+        "trusted_signature": trusted && signed.is_some(),
+        "unsigned_records":counts.map(|v|v.0),
+        "dropped_bytes":counts.map(|v|v.1)
+    });
+    writeln!(out, "{value}")?;
+    Ok(ExitCode::from(exit))
+}
+
+fn open(journal: &OsStr) -> Result<Box<dyn Read>, Error> {
     if journal == "-" {
         return Ok(Box::new(io::stdin().lock()));
     }
@@ -178,29 +258,39 @@ fn open(journal: &str) -> Result<Box<dyn Read>, Error> {
     Ok(Box::new(file))
 }
 
-fn report(verified: &Verified, head: Option<&Head>, trusted: bool) {
+fn report(
+    out: &mut impl Write,
+    verified: &Verified,
+    head: Option<&Head>,
+    trusted: bool,
+) -> io::Result<()> {
     let n = verified.head.seq;
     let records = if n == 1 { "record" } else { "records" };
-    println!("ok: {n} {records}, head {}", verified.head);
+    writeln!(out, "ok: {n} {records}, head {}", verified.head)?;
     match verified.owed.len() {
         0 => {}
-        1 => println!("owed: 1 delivery (factlog owed lists it)"),
-        owed => println!("owed: {owed} deliveries (factlog owed lists them)"),
+        1 => writeln!(out, "owed: 1 delivery (factlog owed lists it)")?,
+        owed => writeln!(out, "owed: {owed} deliveries (factlog owed lists them)")?,
     }
     if let Some(head) = head {
-        println!("ok: holds the published head {head}");
+        writeln!(out, "ok: holds the published head {head}")?;
     }
     if trusted {
-        println!("ok: signed by a trusted key up to {}", verified.signed_head);
+        writeln!(
+            out,
+            "ok: signed by a trusted key up to {}",
+            verified.signed_head
+        )?;
     } else if verified.signed_head.seq > 0 {
-        println!(
+        writeln!(
+            out,
             "note: signed up to {}, by no trusted key: a signature proves origin only if you \
              trust its key (--key)",
             verified.signed_head
-        );
+        )?;
     }
     for key in &verified.signers {
-        println!("signer: {key}");
+        writeln!(out, "signer: {key}")?;
     }
     if verified.unsigned > 0 && (trusted || verified.signed_head.seq > 0) {
         let what = if trusted {
@@ -208,20 +298,26 @@ fn report(verified: &Verified, head: Option<&Head>, trusted: bool) {
         } else {
             "after the last signature"
         };
-        println!("note: {} unsigned records ({what})", verified.unsigned);
+        writeln!(out, "note: {} unsigned records ({what})", verified.unsigned)?;
     }
     if verified.dropped_bytes > 0 {
-        println!(
+        writeln!(
+            out,
             "note: ignored {} bytes after the last complete record (an unfinished append, or a cut)",
             verified.dropped_bytes
-        );
+        )?;
     }
+    Ok(())
 }
 
 fn fail(error: &Error) -> ExitCode {
-    eprintln!("factlog: {}", escape(&error.to_string()));
+    let _ = writeln!(io::stderr(), "factlog: {}", escape(&error.to_string()));
+    if matches!(error, Error::Extended { .. }) {
+        return ExitCode::from(1);
+    }
     if error.is_integrity() {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "factlog: do not fold or extend this journal; compare it with a copy you trust \
              and with the heads you published"
         );

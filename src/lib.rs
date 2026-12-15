@@ -1,9 +1,9 @@
-//! An append-only, hash-chained journal of decided facts.
+//! A tamper-evident audit log for Rust.
 //!
-//! A service appends what it decided, in order. Each record carries the SHA-256 of the
-//! line before it, so a change anywhere breaks every link after it, and a journal whose
-//! chain breaks refuses to open. On start the service folds the records back into its
-//! state, so a dispute from years ago replays exactly as it ran.
+//! Append decisions as JSON Lines and replay them to rebuild state. Each record links
+//! to the previous line by its SHA-256 digest. Keep a head outside the journal to
+//! detect a rewritten or shortened history. Use [`Verifier::exact_head`] to check
+//! a stopped backup or [`Verifier::head`] to allow later appends.
 //!
 //! ```
 //! # fn main() -> Result<(), factlog::Error> {
@@ -11,10 +11,10 @@
 //! use factlog::{Fact, Journal};
 //!
 //! #[derive(serde::Serialize, serde::Deserialize)]
-//! struct Granted { user: String, seats: u32 }
+//! struct Granted { seats: u32 }
 //!
 //! let mut journal = Journal::options().create(true).open(dir.path())?;
-//! journal.append(Fact::json("seats.granted", &Granted { user: "u-17".into(), seats: 3 })?)?;
+//! journal.append(Fact::json("seats.granted", &Granted { seats: 3 })?)?;
 //! let head = journal.head(); // publish it outside the writer
 //!
 //! let mut seats = 0;
@@ -34,8 +34,8 @@
 //!   CLI wraps them.
 //! - **A head for what a chain cannot prove.** Publish [`Journal::head`] outside the
 //!   writer; [`Journal::check`] then tells a cut or rewritten tail apart.
-//! - **Crash safety.** An append is durable when it returns; an append that never
-//!   finished is dropped at the next open; a failed append leaves the previous head.
+//! - **Crash safety.** An append is durable when it returns; a file writer trims an
+//!   unfinished final line on recovery. A timed-out Raft proposal can still commit.
 //! - **Snapshots** bound the replay: [`Journal::snapshot`], [`Journal::latest_snapshot`],
 //!   [`Journal::records_after`].
 //! - **Owed deliveries.** [`Fact::owe`] stores what a decision owes in its own record;

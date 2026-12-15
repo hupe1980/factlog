@@ -14,7 +14,8 @@ fn rate(n: usize, start: Instant) -> f64 {
 }
 
 fn main() -> Result<(), factlog::Error> {
-    let dir = tempfile_dir();
+    let work = tempfile::tempdir()?;
+    let dir = work.path().join("plain");
     let mut journal = Journal::create(&dir)?;
     let body = vec![b'x'; 200];
 
@@ -38,8 +39,7 @@ fn main() -> Result<(), factlog::Error> {
     }
 
     drop(journal);
-    let signed_dir = dir.with_extension("signed");
-    let _ = std::fs::remove_dir_all(&signed_dir);
+    let signed_dir = work.path().join("signed");
     let mut signed = Journal::options()
         .create(true)
         .sign_with(factlog::SigningKey::generate()?)
@@ -56,7 +56,6 @@ fn main() -> Result<(), factlog::Error> {
         );
     }
     drop(signed);
-    std::fs::remove_dir_all(&signed_dir)?;
     let mut journal = Journal::open(&dir)?;
 
     let bulk = 200_000;
@@ -88,12 +87,5 @@ fn main() -> Result<(), factlog::Error> {
         records as f64 / start.elapsed().as_secs_f64()
     );
     drop(copy);
-    std::fs::remove_dir_all(&dir)?;
     Ok(())
-}
-
-fn tempfile_dir() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("factlog-throughput-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    dir
 }

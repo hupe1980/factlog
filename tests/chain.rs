@@ -276,3 +276,109 @@ proptest! {
         let _ = verify(&journal[..]);
     }
 }
+
+#[test]
+fn decoded_body_limit_includes_the_final_base64_quantum() {
+    use factlog::MAX_BODY_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(dir.path()).unwrap();
+    journal
+        .append(Fact::new("bytes", vec![0; MAX_BODY_BYTES]))
+        .unwrap();
+    let mut data = bytes(dir.path());
+    assert!(data.ends_with(b"=\"}\n"));
+    assert_eq!(verify(data.as_slice()).unwrap().head, journal.head());
+    // Replacing padding adds a decoded byte without growing the line.
+    let padding = data.len() - 4;
+    data[padding] = b'A';
+    assert_eq!(broken_at(&data), Some((1, Reason::Body)));
+}
+
+#[test]
+fn json_text_requires_utf8_even_in_skipped_strings() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(dir.path()).unwrap();
+    journal.append(Fact::json("k", &["~"]).unwrap()).unwrap();
+    let mut data = bytes(dir.path());
+    let at = data.iter().position(|&b| b == b'~').unwrap();
+    data[at] = 0xff;
+    assert_eq!(broken_at(&data), Some((1, Reason::Json)));
+}
+
+#[test]
+fn serialized_json_cannot_split_a_record() {
+    let multiline = serde_json::value::RawValue::from_string("[1,\n2]".into()).unwrap();
+    assert!(matches!(Fact::json("k", &multiline), Err(Error::Json(_))));
+}
+
+#[test]
+fn raw_json_preserves_spelling_and_refuses_ambiguous_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(dir.path()).unwrap();
+    let value = r#"{ "b":1.2300, "a":[ "ä\n", 1e+2 ] }"#;
+    let fact = Fact::raw_json("value", value).unwrap();
+    assert_eq!(fact.body(), value.as_bytes());
+    journal.append(fact).unwrap();
+    drop(journal);
+    let read = Journal::open_read_only(dir.path())
+        .unwrap()
+        .record(1)
+        .unwrap();
+    assert!(read.is_json());
+    assert_eq!(read.body(), value.as_bytes());
+    for bad in [
+        "",
+        " {}",
+        "[] ",
+        "[1,\n2]",
+        "1 2",
+        "1,",
+        "[",
+        "null\r",
+        "{\"a\":true}\n",
+    ] {
+        assert!(
+            matches!(Fact::raw_json("k", bad), Err(Error::Json(_))),
+            "{bad:?}"
+        );
+    }
+    assert!(matches!(
+        Fact::raw_json("k", vec![b'"', 255, b'"']),
+        Err(Error::Json(_))
+    ));
+    assert!(matches!(
+        Fact::raw_json("k", vec![0; factlog::MAX_BODY_BYTES + 1]),
+        Err(Error::TooLarge { .. })
+    ));
+}
+
+#[test]
+fn fragmented_line_scans_preserve_offsets_and_errors() {
+    struct Small<'a>(&'a [u8], usize);
+    impl std::io::Read for Small<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let count = self.1.min(buf.len());
+            self.0.read(&mut buf[..count])
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(dir.path()).unwrap();
+    let head = journal
+        .append_all([
+            Fact::new("large", vec![42; 65536]),
+            Fact::raw_json("k", "null").unwrap(),
+        ])
+        .unwrap();
+    let mut data = bytes(dir.path());
+    let last = data.len();
+    data.extend_from_slice(b"unfinished");
+    for width in [1, 7, 65535, 65536, 65537] {
+        let v = verify(Small(&data, width)).unwrap();
+        assert_eq!((v.head, v.dropped_bytes), (head, 10));
+    }
+    data[last - 2] = b'!';
+    assert!(matches!(
+        verify(Small(&data, 7)),
+        Err(Error::Broken { seq: 2, .. })
+    ));
+}

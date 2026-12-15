@@ -5,12 +5,13 @@
 use factlog::{Fact, Journal, Outcome};
 
 fn main() -> Result<(), factlog::Error> {
-    let dir = std::env::temp_dir().join(format!("factlog-outbox-{}", std::process::id()));
-    let mut journal = Journal::options().create(true).open(&dir)?;
+    let work = tempfile::tempdir()?;
+    let dir = work.path();
+    let mut journal = Journal::create(dir)?;
 
     // The decision and its obligations are one record.
     journal.append(
-        Fact::new("seats.granted", b"3 seats for u-17".to_vec())
+        Fact::new("seats.granted", b"3 seats".to_vec())
             .owe("mailer")
             .owe("billing"),
     )?;
@@ -33,7 +34,7 @@ fn main() -> Result<(), factlog::Error> {
 
     // A restart rebuilds the queue from the journal.
     drop(journal);
-    let journal = Journal::open(&dir)?;
+    let journal = Journal::open(dir)?;
     for owed in journal.owed() {
         println!(
             "after restart, still owed to {} (key {})",
@@ -41,6 +42,5 @@ fn main() -> Result<(), factlog::Error> {
             owed.id()
         );
     }
-    std::fs::remove_dir_all(&dir)?;
     Ok(())
 }

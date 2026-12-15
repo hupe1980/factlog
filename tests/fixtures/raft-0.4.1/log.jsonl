@@ -1,0 +1,1 @@
+{"log_id":{"leader_id":{"term":1,"node_id":1},"index":3},"payload":{"Normal":{"time_ms":1797323610856,"facts":[{"kind":"factlog.delivered","body":"eyJzZXEiOjEsInRvIjoibW9yZSJ9","json":true,"settles":[1,"more"]}]}}}

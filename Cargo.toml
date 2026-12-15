@@ -1,11 +1,11 @@
 [package]
 name         = "factlog"
-version      = "0.4.1"
+version      = "0.5.0"
 edition      = "2024"
 rust-version = "1.89"
 license      = "MIT OR Apache-2.0"
 repository   = "https://github.com/hupe1980/factlog"
-description  = "A tamper-evident, hash-chained journal of decided facts: verifiable with sha256sum, signed, crash-safe, with an outbox and failover on an object store or Raft."
+description  = "Tamper-evident audit log for Rust with SHA-256 hash chains, Ed25519 signatures, a transactional outbox and optional Raft or object storage."
 keywords     = ["journal", "event-sourcing", "hash-chain", "raft", "audit"]
 categories   = ["database", "data-structures", "command-line-utilities"]
 readme       = "README.md"
@@ -16,19 +16,21 @@ include      = ["/src/**", "/vectors/**", "/examples/**", "/README.md", "/CHANGE
 [features]
 # An object journal on any object_store::ObjectStore (S3 and compatibles, GCS, Azure, files).
 # Enable the store client's own feature (object_store/aws, …) in your Cargo.toml.
-object-store = ["dep:object_store", "dep:futures-util"]
+object-store = ["dep:bytes", "dep:object_store", "dep:futures-util"]
 # A journal replicated by a Raft group (openraft); bring your own transport.
 raft = ["dep:openraft", "dep:futures-util", "serde/derive", "dep:tokio"]
 
 [dependencies]
 base64       = "0.23"
+bytes        = { version = "1", optional = true }
 ed25519-dalek = "3"
 futures-util = { version = "0.3", optional = true, default-features = false, features = ["alloc"] }
 getrandom    = "0.4"
+memchr       = "2"
 object_store = { version = "0.14", optional = true, default-features = false }
 openraft     = { version = "0.10", optional = true, default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
-serde        = "1"
-serde_json   = { version = "1", features = ["raw_value"] }
+serde        = "1.0.230"
+serde_json   = { version = "1.0.157", features = ["raw_value"] }
 sha2         = "0.11"
 tokio        = { version = "1", optional = true, default-features = false, features = ["rt", "sync", "time"] }
 
@@ -37,9 +39,11 @@ async-trait  = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 object_store = { version = "0.14", features = ["aws", "fs"] }
 proptest     = "1"
+rcgen        = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 serde        = { version = "1", features = ["derive"] }
 tempfile     = "3"
-tokio        = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio        = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
 tracing      = { version = "0.1", default-features = false, features = ["std"] }
 
 [package.metadata.docs.rs]
@@ -59,6 +63,14 @@ required-features = ["object-store"]
 
 [[test]]
 name = "raft"
+required-features = ["raft"]
+
+[[test]]
+name = "raft_restart"
+required-features = ["raft"]
+
+[[test]]
+name = "raft_tls"
 required-features = ["raft"]
 
 [[test]]

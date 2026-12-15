@@ -253,11 +253,16 @@ async fn an_isolated_node_catches_up_by_snapshot() {
     let lagging = (1..=3).find(|&id| id != leader).unwrap();
     group.network.isolate(lagging);
     for i in 0..12u8 {
-        group.append(Fact::new("k", vec![i])).await;
+        group.append(Fact::new("k", vec![i, 0xff, b'\n'])).await;
     }
     group.network.heal(lagging);
     let journals = group.converged().await;
     assert!(all_equal(&journals));
+    let history = group.node(lagging).records_after(0).unwrap();
+    assert_eq!(history.len(), 12);
+    for (i, record) in (0..12u8).zip(history) {
+        assert_eq!(record.body(), &[i, 0xff, b'\n']);
+    }
     assert_eq!(
         Journal::open_read_only(group.node(lagging).journal_dir())
             .unwrap()
@@ -374,6 +379,46 @@ async fn handover(group: &Group, old: &RaftJournal) -> (std::time::Instant, std:
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     panic!("no rival was elected");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_after_a_timeout_cannot_extend_the_same_head_twice() {
+    // Let the request time out well before a new election.
+    let group = Group::start(
+        RaftJournal::options()
+            .timing(
+                Duration::from_millis(50),
+                (Duration::from_secs(2), Duration::from_secs(4)),
+            )
+            .append_timeout(Duration::from_millis(300)),
+    )
+    .await;
+    let leader = group.leader().await;
+    let before = leader.catch_up(WAIT).await.unwrap();
+    let fact = Fact::new("one", vec![42]).owe("out");
+    group.network.isolate(leader.id());
+    let result = leader.append_if_head(before, fact.clone()).await;
+    assert!(matches!(result, Err(Error::TimedOut)), "{result:?}");
+    assert_eq!(leader.head(), before);
+    group.network.heal(leader.id());
+
+    // A quorum read may precede the commit of a proposal already in flight.
+    // Keep the original guard even if the read sees the old head.
+    let observed = leader.catch_up(WAIT).await.unwrap();
+    let retry = leader.append_if_head(before, fact).await;
+    let head = match retry {
+        Ok(head) => head,
+        Err(Error::HeadChanged { actual }) => actual,
+        other => panic!("unexpected retry result {other:?}"),
+    };
+    assert!(observed == before || observed == head);
+    assert_eq!(head.seq, 1);
+    assert!(all_equal(&group.converged().await));
+    for node in group.nodes.iter().flatten() {
+        assert_eq!(node.head(), head);
+        assert_eq!(node.record(1).unwrap().body(), &[42]);
+        assert_eq!(node.owed().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -721,12 +766,15 @@ async fn a_snapshot_stays_valid_across_a_snapshot_install() {
     let leader = group.leader().await.id();
     let lagging = (1..=3).find(|&id| id != leader).unwrap();
     group.node(lagging).snapshot(1, b"at 1").unwrap();
+    let mut pinned = group.node(lagging).replay_after(0).unwrap();
     group.network.isolate(lagging);
     for i in 0..12u8 {
         group.append(Fact::new("k", vec![i])).await;
     }
     group.network.heal(lagging);
     group.converged().await;
+    assert_eq!(pinned.next().unwrap().unwrap().body(), b"x");
+    assert!(pinned.next().is_none());
     let snapshot = group.node(lagging).latest_snapshot().unwrap().unwrap();
     assert_eq!((snapshot.seq(), snapshot.state()), (1, &b"at 1"[..]));
 }
@@ -742,13 +790,21 @@ async fn a_dead_voter_is_replaced_by_a_fresh_node() {
     let fresh = group.open(4).await;
     group.nodes.push(Some(fresh));
 
-    let change = async {
-        group
-            .leader()
-            .await
-            .set_voters([(1, "1"), (2, "2"), (4, "4")], WAIT)
-            .await
-    };
+    // Losing the voter can also start an election between lookup and
+    // submission. Resubmit the same target only on a leadership refusal.
+    let change = tokio::time::timeout(WAIT, async {
+        loop {
+            let result = group
+                .leader()
+                .await
+                .set_voters([(1, "1"), (2, "2"), (4, "4")], WAIT)
+                .await;
+            if !matches!(result, Err(Error::NotLeader { .. })) {
+                break result;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
     let appends = async {
         let mut acked = Vec::new();
         for i in 0..20u8 {
@@ -757,7 +813,7 @@ async fn a_dead_voter_is_replaced_by_a_fresh_node() {
         acked
     };
     let (changed, acked) = tokio::join!(change, appends);
-    changed.unwrap();
+    changed.unwrap().unwrap();
 
     let journals = group.converged().await;
     assert!(all_equal(&journals), "1, 2 and 4 hold the same journal");
@@ -869,5 +925,441 @@ async fn a_node_reads_records_and_checks_heads_like_a_journal() {
         let mut changed = published;
         changed.digest = node.record(2).unwrap().digest();
         assert!(node.check(&changed).is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_one_batch_extends_a_head() {
+    let mut group = Group::start(fast()).await;
+    let leader = group.leader().await;
+    let empty = leader.head();
+    let line = b"{ \"n\": 1.00 }\r\n";
+    let (a, b) = tokio::join!(
+        leader.append_if_head(empty, Fact::new("line", line.to_vec())),
+        leader.append_if_head(empty, Fact::new("line", line.to_vec()))
+    );
+    let head = match (a, b) {
+        (Ok(h), Err(Error::HeadChanged { actual }))
+        | (Err(Error::HeadChanged { actual }), Ok(h)) => {
+            assert_eq!(h, actual);
+            h
+        }
+        pair => panic!("{pair:?}"),
+    };
+    assert_eq!(head.seq, 1);
+    let wrong = factlog::Head {
+        digest: empty.digest,
+        ..head
+    };
+    let batch = || [Fact::new("k", vec![1]), Fact::new("k", vec![2])];
+    assert!(
+        matches!(leader.append_all_if_head(wrong, batch()).await, Err(Error::HeadChanged {actual}) if actual == head)
+    );
+    assert_eq!(
+        leader.append_all_if_head(head, batch()).await.unwrap().seq,
+        3
+    );
+    assert!(all_equal(&group.converged().await));
+    // Replay both the winner and the rejected entries from the Raft log.
+    let peer = leader.id() % 3 + 1;
+    group.stop(peer).await;
+    group.restart(peer).await;
+    group.node(peer).catch_up(WAIT).await.unwrap();
+    assert!(all_equal(&group.converged().await));
+    for node in group.nodes.iter().flatten() {
+        assert_eq!(node.record(1).unwrap().body(), line);
+        assert_eq!(node.head().seq, 3);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leadership_confirmation_and_loss_follow_quorum() {
+    let group = Group::start(fast()).await;
+    let leader = group.leader().await;
+    let term = leader.confirm_leadership(WAIT).await.unwrap();
+    assert_eq!(term, leader.status().term);
+    let other = group.node(leader.id() % 3 + 1);
+    assert!(matches!(
+        other.confirm_leadership(WAIT).await,
+        Err(Error::NotLeader { .. })
+    ));
+    tokio::time::timeout(Duration::from_secs(1), leader.leadership_lost(term - 1))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), leader.leadership_lost(term))
+            .await
+            .is_err()
+    );
+    group.network.isolate(leader.id());
+    let (confirmation, loss) = tokio::join!(
+        leader.confirm_leadership(Duration::from_secs(1)),
+        tokio::time::timeout(Duration::from_secs(3), leader.leadership_lost(term))
+    );
+    assert!(confirmation.is_err());
+    loss.unwrap();
+    assert!(!leader.is_leader());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_single_voter_signals_loss_on_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let network = LocalNetwork::new();
+    let node = fast()
+        .open(1, dir.path(), network.transport(1))
+        .await
+        .unwrap();
+    network.add(&node);
+    node.initialize([(1, "1")]).await.unwrap();
+    node.wait_for_leader(WAIT).await.unwrap();
+    let term = node.confirm_leadership(WAIT).await.unwrap();
+    assert!(node.is_leader());
+    let (closed, lost) = tokio::join!(
+        node.shutdown(),
+        tokio::time::timeout(Duration::from_secs(3), node.leadership_lost(term))
+    );
+    closed.unwrap();
+    lost.unwrap();
+    assert!(!node.is_leader());
+}
+
+#[test]
+fn competing_process_is_locked() {
+    let Some(dir) = std::env::var_os("FACTLOG_TEST_BUSY_NODE") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    assert!(matches!(
+        Journal::open(dir.join("journal")),
+        Err(Error::Locked(_))
+    ));
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            assert!(matches!(
+                RaftJournal::open(1, dir, LocalNetwork::new().transport(1)).await,
+                Err(Error::Locked(_))
+            ));
+        });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refused_recovery_never_touches_a_live_node() {
+    for every in [1, 1000] {
+        let dir = tempfile::tempdir().unwrap();
+        let net = LocalNetwork::new();
+        let node = fast()
+            .snapshot_every(every)
+            .open(1, dir.path(), net.transport(1))
+            .await
+            .unwrap();
+        net.add(&node);
+        node.initialize([(1, "1")]).await.unwrap();
+        node.wait_for_leader(WAIT).await.unwrap();
+        let head = node.append(Fact::new("one", vec![1])).await.unwrap();
+        let sentinel = dir.path().join("raft/.tmp-sentinel");
+        std::fs::write(&sentinel, b"active").unwrap();
+        let before = journal_bytes(&node.journal_dir());
+        assert_ne!(before, b"");
+        assert!(matches!(
+            fast().open(1, dir.path(), net.transport(1)).await,
+            Err(Error::Locked(_))
+        ));
+        assert_eq!(journal_bytes(&node.journal_dir()), before);
+        assert!(sentinel.exists());
+        assert!(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "competing_process_is_locked"])
+                .env("FACTLOG_TEST_BUSY_NODE", dir.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(journal_bytes(&node.journal_dir()), before);
+        assert!(sentinel.exists());
+        node.append_if_head(head, Fact::new("two", vec![2]))
+            .await
+            .unwrap();
+        node.shutdown().await.unwrap();
+        drop(node);
+        let reopened = fast().open(1, dir.path(), net.transport(1)).await.unwrap();
+        reopened.check(&head).unwrap();
+        assert_eq!(reopened.head().seq, 2);
+        reopened.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settlement_requires_the_same_delivery_and_commits_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut other = Journal::create(dir.path()).unwrap();
+    other.append(Fact::new("k", vec![1]).owe("dest")).unwrap();
+    let mut group = Group::start(fast()).await;
+    let head = group.append(Fact::new("k", vec![2]).owe("dest")).await;
+    let leader = group.leader().await;
+    for outcome in [Outcome::Delivered, Outcome::Abandoned] {
+        assert!(matches!(
+            leader.settle(&other.owed()[0], outcome).await,
+            Err(Error::NotOwed { .. })
+        ));
+        assert_eq!(leader.head(), head);
+    }
+    group.converged().await;
+    let peer = leader.id() % 3 + 1;
+    let delivery = group.node(peer).owed().unwrap().remove(0);
+    let (a, b) = tokio::join!(
+        leader.settle(&delivery, Outcome::Delivered),
+        leader.settle(&delivery, Outcome::Abandoned)
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    group.converged().await;
+    group.stop(peer).await;
+    group.restart(peer).await;
+    assert_eq!(group.node(peer).catch_up(WAIT).await.unwrap().seq, 2);
+    assert_eq!(group.node(peer).owed().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn invalid_options_do_not_start_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = fast().timing(
+        Duration::from_secs(2),
+        (Duration::from_secs(1), Duration::from_secs(1)),
+    );
+    assert!(
+        options
+            .open(1, dir.path(), LocalNetwork::new().transport(1))
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "local timing trial, run in release mode"]
+async fn replay_under_load() {
+    use futures_util::StreamExt;
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let network = LocalNetwork::new();
+    let node = fast()
+        .open(1, dir.path(), network.transport(1))
+        .await
+        .unwrap();
+    network.add(&node);
+    node.initialize([(1, "1")]).await.unwrap();
+    node.wait_for_leader(WAIT).await.unwrap();
+    for _ in 0..16 {
+        node.append_all((0..16).map(|_| Fact::new("k", vec![42; 256 * 1024])))
+            .await
+            .unwrap();
+    }
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        let start = Instant::now();
+        let mut reader = std::pin::pin!(node.follow(0));
+        assert_eq!(reader.next().await.unwrap().unwrap().seq(), 1);
+        let first = start.elapsed();
+        for seq in 2..=256 {
+            assert_eq!(reader.next().await.unwrap().unwrap().seq(), seq);
+        }
+        samples.push((first, start.elapsed()));
+    }
+    samples.sort();
+    eprintln!("64 MiB replay, (first record, elapsed) {samples:?}");
+
+    // Keep the first 64 MiB identical across passes, regardless of writer speed.
+    let (ready, start) = tokio::sync::oneshot::channel();
+    let live = node.clone();
+    let reader = tokio::task::spawn_blocking(move || {
+        let mut elapsed = Vec::new();
+        ready.send(()).unwrap();
+        for _ in 0..20 {
+            let began = Instant::now();
+            let mut pass = live.replay_after(0).unwrap();
+            for seq in 1..=256 {
+                assert_eq!(pass.next().unwrap().unwrap().seq(), seq);
+            }
+            elapsed.push(began.elapsed());
+        }
+        elapsed
+    });
+    start.await.unwrap();
+    let mut writes = Vec::new();
+    while !reader.is_finished() {
+        let began = Instant::now();
+        node.append(Fact::new("live", vec![42])).await.unwrap();
+        writes.push(began.elapsed());
+    }
+    let mut elapsed = reader.await.unwrap();
+    elapsed.sort();
+    writes.sort();
+    assert!(
+        !writes.is_empty(),
+        "expected concurrent appends during replay"
+    );
+    let percentile = |p: usize| writes[(writes.len() * p).div_ceil(100) - 1];
+    eprintln!(
+        "20 x 64 MiB under load, median pass {:?}, {} appends, p50 {:?}, p95 {:?}, p99 {:?}",
+        elapsed[elapsed.len() / 2],
+        writes.len(),
+        percentile(50),
+        percentile(95),
+        percentile(99)
+    );
+    node.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_yields_the_good_prefix_before_a_later_error() {
+    use futures_util::StreamExt;
+    let group = Group::start(fast()).await;
+    group
+        .append_all([Fact::new("one", vec![1]), Fact::new("two", vec![2])])
+        .await;
+    let node = group.leader().await;
+    let dir = node.journal_dir();
+    let mut bytes = journal_bytes(&dir);
+    bytes.pop();
+    std::fs::write(dir.join("journal.jsonl"), bytes).unwrap();
+    let mut records = std::pin::pin!(node.follow(0));
+    assert_eq!(records.next().await.unwrap().unwrap().seq(), 1);
+    assert!(matches!(
+        records.next().await,
+        Some(Err(Error::Broken { seq: 2, .. }))
+    ));
+    assert!(records.next().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_has_a_fixed_end_and_resumes_without_a_gap() {
+    use futures_util::StreamExt;
+    let group = Group::start(fast()).await;
+    let head = group
+        .append_all((0..257u32).map(|i| Fact::new("k", i.to_le_bytes().to_vec())))
+        .await;
+    let node = group.leader().await;
+    let pass = node.replay_after(0).unwrap();
+    assert_eq!(pass.head(), head);
+    let mut empty = node.replay_after(head.seq).unwrap();
+    assert!(matches!(
+        node.replay_after(u64::MAX),
+        Err(Error::OutOfRange { .. })
+    ));
+    let next = node
+        .append_if_head(head, Fact::new("after", vec![42]))
+        .await
+        .unwrap();
+    assert!(empty.next().is_none());
+    let seqs: Vec<_> = pass.map(|r| r.unwrap().seq()).collect();
+    assert_eq!(seqs, (1..=head.seq).collect::<Vec<_>>());
+    assert_eq!(node.records_after(head.seq).unwrap().len(), 1);
+    let mut follow = std::pin::pin!(node.follow(head.seq));
+    assert_eq!(follow.next().await.unwrap().unwrap().digest(), next.digest);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_stops_once_at_changed_bytes() {
+    let group = Group::start(fast()).await;
+    group
+        .append_all((0..3).map(|i| Fact::new("k", vec![i])))
+        .await;
+    let node = group.leader().await;
+    let path = node.journal_dir().join("journal.jsonl");
+    let bytes = std::fs::read(&path).unwrap();
+    let starts: Vec<_> = std::iter::once(0)
+        .chain(
+            bytes
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| (*b == b'\n').then_some(i + 1)),
+        )
+        .collect();
+    for (after, index) in [(0, 1), (0, 2), (2, 1)] {
+        let mut changed = bytes.clone();
+        changed[starts[index]] = b'!';
+        std::fs::write(&path, changed).unwrap();
+        let err = node
+            .replay_after(after)
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>);
+        assert!(matches!(err, Err(Error::Broken { seq, .. }) if seq == index as u64 + 1));
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    let mut replay = node.replay_after(0).unwrap();
+    std::fs::write(&path, &bytes[..starts[2]]).unwrap();
+    assert_eq!(replay.next().unwrap().unwrap().seq(), 1);
+    assert_eq!(replay.next().unwrap().unwrap().seq(), 2);
+    assert!(matches!(
+        replay.next(),
+        Some(Err(Error::Broken { seq: 3, .. }))
+    ));
+    assert!(replay.next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paused_signed_replay_allows_writes_and_survives_shutdown() {
+    let group = Group::start(fast().sign_with(SigningKey::from_bytes(&[19; 32]))).await;
+    let head = group.append(Fact::new("one", vec![1]).owe("out")).await;
+    let node = group.leader().await;
+    let mut reader = node.replay_after(0).unwrap();
+    assert_eq!(reader.next().unwrap().unwrap().seq(), 1);
+    node.append(Fact::new("later", vec![])).await.unwrap();
+    node.shutdown().await.unwrap();
+    assert_eq!(reader.next().unwrap().unwrap().digest(), head.digest);
+    assert!(reader.next().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_waits_beyond_the_tip_and_drains_on_shutdown() {
+    use futures_util::{FutureExt, StreamExt};
+    let group = Group::start(fast()).await;
+    let node = group.leader().await;
+    let mut reader = std::pin::pin!(node.follow(1));
+    assert!(reader.next().now_or_never().is_none());
+    let head = node
+        .append_all([Fact::new("one", vec![]), Fact::new("two", vec![])])
+        .await
+        .unwrap();
+    node.shutdown().await.unwrap();
+    assert_eq!(reader.next().await.unwrap().unwrap().digest(), head.digest);
+    assert!(reader.next().await.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_capacity_includes_the_envelope_and_local_limit() {
+    let group = Group::start(fast()).await;
+    let node = group.leader().await;
+    let before = node.snapshot_size().unwrap();
+    let head = node.append(Fact::new("one", vec![42; 4096])).await.unwrap();
+    let size = node.snapshot_size().unwrap();
+    assert_eq!(size.head, head);
+    assert_eq!(
+        size.journal_bytes,
+        journal_bytes(&node.journal_dir()).len() as u64
+    );
+    assert!(size.message_bytes > size.journal_bytes);
+    assert!(size.message_bytes > before.message_bytes);
+    let exact = usize::try_from(size.message_bytes).unwrap();
+    assert!(size.fits_in(exact));
+    assert!(!size.fits_in(exact - 1));
+    let forged = br#"{"Snapshot":{"data":"AA=="}}"#;
+    let error = node.handle(forged.as_slice()).await;
+    assert!(error.starts_with(br#"{"Error":"#));
+    assert_eq!(node.head(), head);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_preserves_raw_json_spelling() {
+    let group = Group::start(fast()).await;
+    let value = r#"{ "n": -0.00e+2 }"#;
+    group.append(Fact::raw_json("k", value).unwrap()).await;
+    assert!(all_equal(&group.converged().await));
+    for node in group.nodes.iter().flatten() {
+        let record = node.record(1).unwrap();
+        assert!(record.is_json());
+        assert_eq!(record.body(), value.as_bytes());
     }
 }

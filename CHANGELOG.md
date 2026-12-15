@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.0 (2026-12-15)
+
+### Upgrade
+
+- Upgrade all Raft voters and learners together. Stop writes and preserve each
+  node directory before replacing binaries. The batch and snapshot messages
+  changed. Version 1 journal records and test vectors are unchanged.
+- Object-store merging is explicit by default. Schedule `merge().await` between
+  batches or set `merge_every(1_000)` for the previous inline schedule.
+- CLI `--key` requires a valid signature. Invalid UTF-8, multiline JSON and
+  oversized decoded bodies previously accepted in some paths now fail validation.
+
+### Audit and storage
+
+- Add `--exact-head`, `--strict` and `--head` across CLI readers, plus
+  `verify --json`, `Verifier::exact_head`, `strict` and `require_signature`.
+  Validate before exporting deliveries and avoid cloning the replayed ledger.
+- Preserve encoded JSON values with `Fact::raw_json`. Validate delivery IDs
+  and reject repeated settlements on all backends.
+- Bound object reads and merges to 16 concurrent requests and 256 MiB of
+  selected payload. Add `unmerged_segments()` and reject exhausted indexes.
+- Protect recovery with exclusive writer locks and limit temporary file cleanup
+  to reserved names.
+
+### Raft
+
+- Add guarded appends, quorum confirmation, leadership loss notification
+  and finite replay with `replay_after`.
+- Expose snapshot size, snapshot and purge indexes. Check retained log
+  continuity and snapshot coverage before journal rollback.
+- Add signed upgrade, mutual TLS and three-container failover drills.
+
 ## 0.4.1 (2026-12-05)
 
 ### Changed

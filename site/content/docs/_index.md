@@ -7,9 +7,8 @@ page_template = "docs-page.html"
 insert_anchor_links = "right"
 +++
 
-factlog is a Rust library. A service appends the facts it decided to a journal and folds
-them back into its state on start. Every record carries the SHA-256 of the line before
-it, so anyone can verify a journal without trusting the service that wrote it.
+factlog stores a tamper-evident audit log in JSON Lines. Append decisions,
+track deliveries and verify a saved head with the Rust API or the CLI.
 
 New here? Start with [Getting started](@/docs/getting-started.md), then read
 [How it works](@/docs/how-it-works.md) for the ideas behind it. The API reference is on

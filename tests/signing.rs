@@ -413,3 +413,24 @@ fn a_reader_ignores_its_signing_key() {
         .unwrap();
     assert_eq!(reader.signers(), [a.public_key()]);
 }
+
+#[test]
+fn audit_policies_leave_recovery_prefix_readable() {
+    let key = include_str!("../vectors/signed.pub")
+        .trim()
+        .parse()
+        .unwrap();
+    let unsigned = &include_bytes!("../vectors/intact.jsonl")[..];
+    let verifier = Verifier::new().trust(key);
+    assert_eq!(verifier.verify(unsigned).unwrap().head.seq, 0);
+    assert!(matches!(
+        verifier.clone().require_signature().verify(unsigned),
+        Err(Error::MissingSignature { unsigned: 6, .. })
+    ));
+    let tail = &include_bytes!("../vectors/signed-forged-tail.jsonl")[..];
+    assert!(verifier.verify(tail).unwrap().unsigned > 0);
+    assert!(matches!(
+        verifier.strict().verify(tail),
+        Err(Error::Incomplete { .. })
+    ));
+}

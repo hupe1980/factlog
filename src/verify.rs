@@ -49,7 +49,7 @@ impl<R: Read> LineReader<R> {
                     Line::Torn(self.line.len() as u64)
                 });
             }
-            let (take, done) = match available.iter().position(|&b| b == b'\n') {
+            let (take, done) = match memchr::memchr(b'\n', available) {
                 Some(i) => (i + 1, true),
                 None => (available.len(), false),
             };
@@ -219,19 +219,20 @@ impl Replay {
         seal
     }
 
-    pub(crate) fn owed(&self) -> Vec<Owed> {
-        self.ledger.as_ref().map(Ledger::owed).unwrap_or_default()
+    pub(crate) fn unsigned(&self) -> u64 {
+        self.chain.head.seq - self.signed_head().seq
     }
 
-    fn verified(&self, dropped_bytes: u64, unsigned: u64) -> Verified {
+    fn verified(self, dropped_bytes: u64, unsigned: u64) -> Verified {
+        let signed_head = self.signed_head();
         Verified {
             head: self.chain.head,
             term: self.chain.term,
             dropped_bytes,
-            owed: self.owed(),
-            signed_head: self.signed_head(),
+            owed: self.ledger.map(Ledger::into_owed).unwrap_or_default(),
+            signed_head,
             unsigned,
-            signers: self.signers.keys().to_vec(),
+            signers: self.signers.into_keys(),
         }
     }
 }
@@ -272,12 +273,12 @@ pub(crate) fn signature_body(key: &SigningKey, head: &Head) -> String {
 }
 
 /// Scans a whole journal, calling `each` with the offset and digest of every record.
-/// The replay holds the ledger and the signatures of the whole journal (not cut).
+/// Returns the uncut replay, complete byte length and dropped tail length.
 pub(crate) fn scan<R: Read>(
     reader: R,
     trust: Trust,
     mut each: impl FnMut(u64, &Parsed, &Digest),
-) -> Result<(Verified, u64, Replay), Error> {
+) -> Result<(Replay, u64, u64), Error> {
     let mut lines = LineReader::new(reader);
     let mut replay = Replay::new(trust);
     loop {
@@ -293,14 +294,8 @@ pub(crate) fn scan<R: Read>(
                     reason: Reason::TooLong,
                 });
             }
-            Line::Torn(dropped) => {
-                let unsigned = replay.chain.head.seq - replay.signed_head().seq;
-                return Ok((replay.verified(dropped, unsigned), start, replay));
-            }
-            Line::End => {
-                let unsigned = replay.chain.head.seq - replay.signed_head().seq;
-                return Ok((replay.verified(0, unsigned), start, replay));
-            }
+            Line::Torn(dropped) => return Ok((replay, start, dropped)),
+            Line::End => return Ok((replay, start, 0)),
         }
     }
 }
@@ -326,7 +321,7 @@ pub(crate) fn scan<R: Read>(
 ///
 /// [`Error::Broken`] naming the first broken record, or [`Error::Io`].
 pub fn verify(reader: impl Read) -> Result<Verified, Error> {
-    scan(reader, Trust::default(), |_, _, _| {}).map(|(verified, _, _)| verified)
+    Verifier::new().verify(reader)
 }
 
 /// Verification with conditions: a published head to hold, keys to trust.
@@ -349,7 +344,10 @@ pub fn verify(reader: impl Read) -> Result<Verified, Error> {
 #[derive(Debug, Clone, Default)]
 #[must_use]
 pub struct Verifier {
+    require_signature: bool,
+    strict: bool,
     head: Option<Head>,
+    exact: bool,
     trust: Vec<PublicKey>,
 }
 
@@ -361,6 +359,16 @@ impl Verifier {
 
     /// The journal must still hold this head, published earlier: not truncated, not forked.
     pub fn head(mut self, head: Head) -> Verifier {
+        self.exact = false;
+        self.head = Some(head);
+        self
+    }
+
+    /// Require complete input ending at `head`. Implies [strict verification](Self::strict).
+    /// A valid extension returns [`Error::Extended`]. The last call to
+    /// [`head`](Self::head) or `exact_head` selects the anchor policy.
+    pub fn exact_head(mut self, head: Head) -> Self {
+        self.exact = true;
         self.head = Some(head);
         self
     }
@@ -373,31 +381,59 @@ impl Verifier {
         self
     }
 
+    /// Require at least one valid signature. Also use [`trust`](Self::trust) to
+    /// restrict which public keys may sign the journal.
+    pub fn require_signature(mut self) -> Self {
+        self.require_signature = true;
+        self
+    }
+
+    /// Reject unfinished lines and, with trusted keys, records beyond the signed
+    /// prefix. Use [`require_signature`](Self::require_signature) to reject empty input.
+    pub fn strict(mut self) -> Self {
+        self.strict = true;
+        self
+    }
+
     /// Verifies the journal read from `reader`.
     ///
     /// # Errors
     ///
-    /// As [`verify`], plus [`Error::Truncated`] and [`Error::Forked`] against the head.
+    /// [`Error::MissingSignature`] or [`Error::Incomplete`] if a requested policy fails.
+    /// As [`verify`], plus [`Error::Truncated`], [`Error::Forked`] or [`Error::Extended`] against the head.
     pub fn verify(&self, reader: impl Read) -> Result<Verified, Error> {
-        let mut at: Vec<(u64, Digest)> = Vec::new();
+        let mut at = None;
         let wanted = self.head.map(|h| h.seq);
-        let (full, _, mut replay) =
+        let (mut replay, _, dropped_bytes) =
             scan(reader, Trust(self.trust.clone()), |_, parsed, digest| {
                 if Some(parsed.seq) == wanted {
-                    at.push((parsed.seq, *digest));
+                    at = Some(*digest);
                 }
             })?;
-        let verified = if self.trust.is_empty() {
-            full
-        } else {
+        let unsigned = replay.unsigned();
+        if self.require_signature && replay.signed_head() == Head::EMPTY {
+            return Err(Error::MissingSignature {
+                unsigned,
+                dropped_bytes,
+            });
+        }
+        if (self.strict || self.exact)
+            && (dropped_bytes != 0 || (!self.trust.is_empty() && unsigned != 0))
+        {
+            return Err(Error::Incomplete {
+                unsigned,
+                dropped_bytes,
+            });
+        }
+        if !self.trust.is_empty() {
             replay.cut();
-            replay.verified(full.dropped_bytes, full.unsigned)
-        };
+        }
+        let journal = replay.chain.head;
         if let Some(head) = &self.head {
             let found = if head.seq == 0 {
                 Some(Digest::ZERO)
-            } else if head.seq <= verified.head.seq {
-                at.first().map(|(_, digest)| *digest)
+            } else if head.seq <= journal.seq {
+                at
             } else {
                 None
             };
@@ -405,7 +441,7 @@ impl Verifier {
                 None => {
                     return Err(Error::Truncated {
                         published: *head,
-                        journal: verified.head,
+                        journal,
                     });
                 }
                 Some(digest) if digest != head.digest => {
@@ -415,10 +451,16 @@ impl Verifier {
                         journal: digest,
                     });
                 }
+                Some(_) if self.exact && journal.seq > head.seq => {
+                    return Err(Error::Extended {
+                        expected: *head,
+                        journal,
+                    });
+                }
                 Some(_) => {}
             }
         }
-        Ok(verified)
+        Ok(replay.verified(dropped_bytes, unsigned))
     }
 }
 

@@ -66,8 +66,27 @@ pub struct Status {
     pub applied: Option<u64>,
     /// The last Raft log index this node knows committed.
     pub committed: Option<u64>,
+    /// Last Raft log index included in the local replication snapshot.
+    /// This is independent of the application's folded state and record sequence.
+    pub snapshot: Option<u64>,
+    /// Last Raft log index purged locally. The journal keeps the entire history.
+    pub purged: Option<u64>,
     /// On the leader, every other voter; empty elsewhere.
     pub peers: BTreeMap<u64, Peer>,
+}
+
+/// Time until the local leadership signal expires. A single voter needs no peer ack.
+pub(super) fn remaining(m: &RaftMetrics<TypeConfig>, lease: Duration) -> Duration {
+    if m.state != ServerState::Leader || m.running_state.is_err() {
+        return Duration::ZERO;
+    }
+    let configs = m.membership_config.membership().get_joint_config();
+    if matches!(configs.as_slice(), [only] if only.len() == 1 && only.contains(&m.id)) {
+        return lease;
+    }
+    m.last_quorum_acked.map_or(Duration::ZERO, |ack| {
+        lease.saturating_sub(ack.into_inner().elapsed())
+    })
 }
 
 impl Status {
@@ -100,9 +119,7 @@ impl Status {
             ServerState::Learner => Role::Learner,
             ServerState::Shutdown => Role::Shutdown,
         };
-        let leading = role == Role::Leader
-            && m.running_state.is_ok()
-            && (voters.len() <= 1 || last_quorum_ack.is_some_and(within));
+        let leading = !remaining(m, lease).is_zero();
         let last_index = m.last_log_index.unwrap_or(0);
         let mut peers = BTreeMap::new();
         if role == Role::Leader {
@@ -139,6 +156,8 @@ impl Status {
             head,
             applied: m.last_applied.map(|id| id.index),
             committed: m.local_committed.map(|id| id.index),
+            snapshot: m.snapshot.map(|id| id.index),
+            purged: m.purged.map(|id| id.index),
             peers,
         }
     }

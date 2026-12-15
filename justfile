@@ -23,7 +23,7 @@ test:
 
 # Run the tests on the minimum supported Rust version.
 msrv:
-    cargo +{{msrv}} test --locked --all-features
+    CARGO_INCREMENTAL=0 cargo +{{msrv}} test --locked --all-features
 
 # Check advisories, licences and sources of every dependency.
 deny:
@@ -48,9 +48,21 @@ simulate runs="10000":
 replay seed:
     FACTLOG_SIM_SEED={{seed}} cargo test --features object-store --test simulation -- --nocapture
 
-# The Raft failover drill: kill the leader under load.
+# The Raft failover drill: isolate the leader under load.
 raft-drill:
     cargo test --release --features raft --test raft_drill -- --nocapture
+
+# Recover a late voter over mutual TLS with fresh test certificates on loopback.
+raft-tls:
+    cargo test --release --locked --features raft --test raft_tls -- --nocapture
+
+# Measure first record, sustained replay and concurrent append latency.
+raft-replay:
+    cargo test --release --locked --features raft --test raft replay_under_load -- --ignored --nocapture
+
+# Measure Raft replay and install an 800 MiB snapshot locally (allow 3 GiB disk and 1 GiB RAM).
+raft-capacity: raft-replay
+    cargo test --release --locked --features raft --lib snapshot_message_beyond_base64 -- --ignored --nocapture
 
 # Rewrite the test vectors. A diff there is a format change: a new major version.
 bless:
@@ -81,3 +93,15 @@ site-check:
 package:
     cargo package --list
     cargo package
+
+# Compare inline and caller-scheduled chunk creation under simulated store latency
+object-maintenance:
+    cargo test --locked --features object-store --test object maintenance_latency -- --ignored --nocapture
+
+# Rehearse a signed stopped-group Raft upgrade and reject damaged storage
+raft-restart:
+    cargo test --locked --features raft --test raft_restart
+
+# Recover after purge, lose the leader and restart over mutual TLS (Docker)
+raft-network:
+    scripts/raft-network.sh

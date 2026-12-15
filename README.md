@@ -4,81 +4,123 @@
 [![crates.io](https://img.shields.io/crates/v/factlog.svg)](https://crates.io/crates/factlog)
 [![docs.rs](https://img.shields.io/docsrs/factlog)](https://docs.rs/factlog)
 
-**A tamper-evident journal of decided facts, for Rust services.**
+**A tamper-evident audit log for Rust.**
 
-A service appends what it decided and folds the records back into its state on start.
-Every record carries the SHA-256 of the line before it, so anyone can verify the journal
-with `sha256sum`, without trusting the service that wrote it.
+Append decisions as JSON Lines, replay them to rebuild state and track pending
+deliveries in the same write. Each record links to the previous line by its
+SHA-256 digest. Save the final digest and sequence outside the journal to detect
+changes, including a missing tail.
 
 **[Documentation](https://hupe1980.github.io/factlog/docs/)** ·
 [API reference](https://docs.rs/factlog) ·
 [Record format](https://hupe1980.github.io/factlog/docs/format/)
 
+## First journal
+
+Use Rust 1.89 or newer. The default file backend needs no feature flags.
+
+```sh
+cargo install factlog --version 0.5.0 --locked
+cargo new first-journal
+cd first-journal
+cargo add factlog@0.5
+```
+
+Replace `src/main.rs` with the following code.
+
 ```rust
 use factlog::{Fact, Journal};
 
-let mut journal = Journal::options().create(true).open("data/journal")?;
+fn main() -> Result<(), factlog::Error> {
+    let mut journal = Journal::create("data/journal")?;
+    let head = journal.append_all([
+        Fact::json("count", &3_u64)?,
+        Fact::json("count", &5_u64)?.owe("export"),
+    ])?;
+    println!("{head}"); // Save this outside the journal.
+    drop(journal);
 
-// Append what you decided, and what it owes.
-journal.append(Fact::json("seats.granted", &granted)?.owe("mailer"))?;
-
-// On start, fold the records back into state.
-for record in journal.records()? {
-    state.apply(&record?);
+    let reader = Journal::open_read_only("data/journal")?;
+    reader.check(&head)?;
+    let mut total = 0_u64;
+    for record in reader.records()? {
+        total += record?.json::<u64>()?;
+    }
+    assert_eq!(total, 8);
+    assert_eq!(reader.owed().len(), 1);
+    Ok(())
 }
-
-// Publish the head; check against it later.
-let head = journal.head();
-journal.check(&head)?;
 ```
 
 ```sh
-cargo add factlog
+PUBLISHED_HEAD=$(cargo run --quiet) &&
+  factlog verify data/journal --json --exact-head "$PUBLISHED_HEAD"
 ```
 
-## Why
+This first journal is unsigned. The head pins the exact history from the
+first run. Keep it independently so a shorter, internally consistent copy
+fails verification. Use `Journal::open` to resume an existing journal.
 
-Most services log **commands** and replay them, which decides again against today's
-rules. factlog keeps **decided facts**: a dispute from years ago replays exactly as it ran.
-And because the journal is chained and signed, it is evidence, not just a log.
+## Choose the body representation
 
-## What you get
+| Input | Constructor | What the journal stores |
+|---|---|---|
+| Opaque bytes, including an entire JSONL line with its newline | `Fact::new` | Base64 |
+| A Rust value | `Fact::json` | Serialized JSON |
+| One already encoded UTF-8 JSON value | `Fact::raw_json` | The exact input inline, including interior spacing and number spelling |
 
-- **Verifiable by anyone.** JSON Lines with one canonical encoding; a broken chain refuses
-  to open and names the first broken record. A published head catches cut tails. Audit a
-  copy straight from its bytes.
-- **Crash-safe.** Durable when `append` returns; a torn write never blocks the next start.
-- **A transactional outbox.** A fact names the deliveries it owes in its own record;
-  restarts and takeovers resume every delivery, deduplicated by a stable id.
-- **Signed.** Ed25519 on every append; readers that trust the key never see records
-  written without it. The same key signs your own messages, which never pass for journal
-  signatures.
-- **Erasure that holds.** Personal data lives in a spool under a salted reference; erasing
-  it leaves a journal that still verifies.
-- **Failover without a protocol of its own:**
+Reading returns the stored body bytes. The 8 MiB limit applies
+to decoded bytes or the inline JSON text. Raw JSON must fit on one line
+without leading or trailing whitespace.
+
+## Choose a backend
 
 | | File | Object store (`object-store`) | Raft group (`raft`) |
 |---|---|---|---|
 | One writer by | an OS file lock | create-only writes on S3, GCS, Azure… | openraft's election |
-| Takeover | restart | open on another instance | automatic, about 0.6 s |
+| Takeover | restart | open on another instance | automatic after election |
 
-## Check it without factlog
+With [Raft](https://hupe1980.github.io/factlog/docs/raft/), use
+`append_if_head(expected, fact)` when the decision depends on what you read. Only one
+nonempty append can extend that head. Success means a majority committed and the writer
+applied it. After a timeout, a proposal can still commit. Retry with the
+original expected head and check committed records for your operation ID.
+Use `confirm_leadership(timeout)` for a fresh quorum check and
+`leadership_lost(term)` to stop work. Supply an authenticated, encrypted transport.
+
+A three-voter group tolerates one unavailable voter while the other two can
+communicate. Use a separate directory per node and upgrade all members together.
+[Check recovery capacity](https://hupe1980.github.io/factlog/docs/raft/#monitor-recovery-capacity)
+before the full journal approaches the 1 GiB snapshot message limit.
+
+On an [object store](https://hupe1980.github.io/factlog/docs/object-store/),
+schedule `merge().await` between batches to reduce the cost of future opens.
+
+## Audit a journal
+
+Check the first link by hand. For a signed journal, add the trusted public key.
 
 ```sh
 sed -n 1p data/journal/journal.jsonl | sha256sum     # the digest of line 1
 sed -n 2p data/journal/journal.jsonl | jq -r .prev   # the same 64 hex digits
-factlog verify data/journal --head 1:68e2f0ba…       # cargo install factlog
+factlog verify data/journal --strict --json --key "$PUBLIC_KEY" --head "$PUBLISHED_HEAD"
 ```
 
-## Proof
+A key requires a valid signature. Strict mode rejects unfinished lines and, with keys,
+unsigned suffixes. Keep the published head independently to detect rollback.
+[CLI guide](https://hupe1980.github.io/factlog/docs/cli/) covers prefix checks and exit codes.
 
-Every guarantee has a test that fails without it: property tests on the chain, every crash
-point of an append, 10 000 seeded failure runs on object stores, a drill against MinIO and
-SeaweedFS, openraft's storage conformance suite, and a drill that kills the Raft leader
-under load. See [Guarantees and security](https://hupe1980.github.io/factlog/docs/guarantees/).
+Use `--head` for a growing journal and `--exact-head` for a stopped backup.
+The [transactional outbox](https://hupe1980.github.io/factlog/docs/deliveries/)
+retains deliveries until settlement. Deduplicate retries by delivery ID.
 
-Rust 1.89 or newer. `#![forbid(unsafe_code)]`. Report vulnerabilities privately, see
-[SECURITY.md](SECURITY.md).
+## Run the examples and tests
+
+From the repository, try `cargo run --example quickstart` or `cargo run --example outbox`.
+Run `just ci` for local checks and `just raft-network` for a three-voter
+[Docker rehearsal](https://hupe1980.github.io/factlog/docs/raft/#three-container-rehearsal).
+See [guarantees and tests](https://hupe1980.github.io/factlog/docs/guarantees/)
+and the [security policy](https://github.com/hupe1980/factlog/security/policy).
 
 ## License
 

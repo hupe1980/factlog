@@ -6,9 +6,9 @@
   "@context": "https://schema.org",
   "@type": "SoftwareSourceCode",
   "name": "factlog",
-  "description": "{{ config.description }}",
-  "url": "{{ config.base_url }}/",
-  "codeRepository": "{{ config.extra.repo }}",
+  "description": {{ config.description | json_encode | safe }},
+  "url": "{{ config.base_url | safe }}/",
+  "codeRepository": {{ config.extra.repo | json_encode | safe }},
   "programmingLanguage": "Rust",
   "runtimePlatform": "Rust {{ config.extra.msrv }}+",
   "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
@@ -20,15 +20,14 @@
 <section class="hero">
   <div class="hero-text">
     <p class="eyebrow">Rust library · MIT or Apache-2.0</p>
-    <h1>A journal of what your service decided, that <em>anyone can verify</em>.</h1>
-    <p class="lead">factlog appends decided facts to a hash-chained journal and folds them back into state.
-      Check any journal with <code>sha256sum</code>, sign it, keep it crash-safe, owe deliveries in the same write,
-      and fail over on a disk, an S3 bucket or a Raft group.</p>
+    <h1>A tamper-evident <em>audit log</em> for Rust</h1>
+    <p class="lead">Record decisions as JSON Lines. Verify the SHA-256 chain, replay history
+      and track pending deliveries in the same journal.</p>
     <p class="actions">
       <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
       <a class="button" href="{{ get_url(path='@/docs/how-it-works.md') }}">How it works</a>
     </p>
-    <p class="install"><code>cargo add factlog</code></p>
+    <p class="install"><code>cargo add factlog</code> · v{{ config.extra.version }} · Rust {{ config.extra.msrv }}+</p>
   </div>
   <div class="hero-code" aria-label="Example">
     {{ section.content | safe }}
@@ -39,34 +38,34 @@
   <h2 id="why" class="visually-hidden">Why factlog</h2>
   <div class="cols">
     <div>
-      <h3>Facts, not commands</h3>
-      <p>A record says what was decided, with everything needed to fold it. Replaying never decides again,
-        so fixing a rule tomorrow never changes what happened today.</p>
+      <h3>What does a record contain?</h3>
+      <p>A kind, a timestamp, your JSON or binary payload and a link to the previous record.
+        List any deliveries the decision requires.</p>
     </div>
     <div>
-      <h3>Proof without trust</h3>
-      <p>Each line carries the SHA-256 of the line before. An auditor checks the journal with standard tools
-        and a published head, not with the service that wrote it.</p>
+      <h3>How do I detect a rollback?</h3>
+      <p>Save the last sequence number and digest outside the writer. Compare that head
+        with the journal using <code>factlog verify</code>.</p>
     </div>
     <div>
-      <h3>No protocol of its own</h3>
-      <p>Failover borrows proven consensus: an object store's conditional write, or Raft through openraft.
-        factlog adds no lease, no heartbeat, no replication scheme to get wrong.</p>
+      <h3>Can I survive a node failure?</h3>
+      <p>Three Raft voters can keep writing while two can communicate.
+        With shared object storage, a replacement writer can take over.</p>
     </div>
   </div>
 </section>
 
 <section class="section" aria-labelledby="features">
-  <h2 id="features">Everything a record of decisions needs</h2>
+  <h2 id="features">Journal features</h2>
   <div class="grid">
     <a class="card" href="{{ get_url(path='@/docs/how-it-works.md') }}#the-chain"><h3>Verifiable by anyone</h3><p>JSON Lines with one canonical encoding. <code>sed -n 1p | sha256sum</code> checks a link.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#crash-safety"><h3>Crash-safe</h3><p>Durable when <code>append</code> returns; a torn write never blocks the next start.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/deliveries.md') }}"><h3>Transactional outbox</h3><p>A fact and what it owes are one write. Restarts and takeovers resume every delivery.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/signing.md') }}"><h3>Signed</h3><p>Ed25519 on every append. Readers that trust the key never see records written without it; the same key signs your own messages.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#crash-safety"><h3>Crash-safe</h3><p>Successful appends are durable. A file writer trims an unfinished final line on recovery.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/deliveries.md') }}"><h3>Transactional outbox</h3><p>Store facts and delivery obligations together. Use stable IDs to deduplicate retries.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/signing.md') }}"><h3>Signed</h3><p>Sign each append with Ed25519. Verify the signed history against trusted public keys.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/object-store.md') }}"><h3>Failover on S3</h3><p>Create-only segments decide the one writer. A takeover deposes the old one.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/raft.md') }}"><h3>Raft group</h3><p>Three nodes, byte-identical journals, a new leader in about 0.6 s, a dead node replaced in one call.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/personal-data.md') }}"><h3>Erasure that holds</h3><p>Personal data lives in a spool; the chain keeps a salted reference and stays verifiable.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#snapshots"><h3>Snapshots</h3><p>Bounded start-up: load the newest valid snapshot, replay what follows.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/raft.md') }}"><h3>Raft group</h3><p>Replicate the journal across voters with automatic leader election.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/personal-data.md') }}"><h3>Personal data</h3><p>Personal data lives in a spool; the chain keeps a salted reference and stays verifiable.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#snapshots"><h3>Snapshots</h3><p>Rebuild state from a saved snapshot and replay only later records.</p></a>
   </div>
 </section>
 
@@ -82,7 +81,7 @@
       <path class="link" d="M460 75 H505" marker-end="url(#arrow)"/>
       <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10z"/></marker></defs>
     </svg>
-    <figcaption>Change any byte and every later link breaks. Publish the head, and a cut tail shows too.</figcaption>
+    <figcaption>Each link checks the preceding line. An independently saved head also detects a missing tail.</figcaption>
   </figure>
   <ol class="steps">
     <li><strong>Append</strong> what you decided: a kind, a body, the deliveries it owes.</li>
@@ -97,9 +96,9 @@
   <table>
     <thead><tr><th scope="col"></th><th scope="col">File</th><th scope="col">Object store</th><th scope="col">Raft group</th></tr></thead>
     <tbody>
-      <tr><th scope="row">For</th><td>one instance, development, edge</td><td>central services that can wait 10–100 ms per write</td><td>services that must run when a store is unreachable</td></tr>
+      <tr><th scope="row">For</th><td>one instance, development, edge</td><td>central services that can wait 10–100 ms per write</td><td>services that need automatic failover</td></tr>
       <tr><th scope="row">One writer by</th><td>an OS file lock</td><td>create-only writes (<code>If-None-Match</code>)</td><td>Raft election</td></tr>
-      <tr><th scope="row">Takeover</th><td>restart</td><td>open on another instance: tens of ms</td><td>automatic: about 0.6 s</td></tr>
+      <tr><th scope="row">Takeover</th><td>restart</td><td>open on another instance</td><td>automatic after election</td></tr>
       <tr><th scope="row">Feature</th><td>default</td><td><code>object-store</code></td><td><code>raft</code></td></tr>
     </tbody>
   </table>
@@ -107,21 +106,21 @@
 </section>
 
 <section class="section proof" aria-labelledby="proof">
-  <h2 id="proof">Proof before promise</h2>
-  <p class="section-lead">Every guarantee has a test that fails without it.</p>
+  <h2 id="proof">How factlog is tested</h2>
+  <p class="section-lead">The test suite checks recovery, failover and independent verification.</p>
   <ul class="stats">
     <li><strong>10 000</strong><span>seeded runs of crashes, lost and ambiguous writes, takeovers</span></li>
-    <li><strong>~0.6 s</strong><span>Raft takeover with the leader killed under load</span></li>
+    <li><strong>~0.6 s</strong><span>Raft takeover in a local leader isolation drill</span></li>
     <li><strong>600+ MB/s</strong><span>open and verify on a laptop SSD</span></li>
-    <li><strong>0</strong><span>lines of <code>unsafe</code>; no panic on any input</span></li>
+    <li><strong>0</strong><span>lines of unsafe Rust in factlog</span></li>
   </ul>
   <p><a href="{{ get_url(path='@/docs/guarantees.md') }}">See every guarantee and its test →</a></p>
 </section>
 
 <section class="cta">
-  <h2>Start with three lines</h2>
-  <p><code>cargo add factlog</code>, open a journal, append a fact.</p>
+  <h2>Verify your first journal</h2>
+  <p>Append two facts, reopen the journal and check the saved head.</p>
   <p class="actions"><a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Read the guide</a>
-    <a class="button" href="{{ config.extra.repo }}">Star on GitHub</a></p>
+    <a class="button" href={{ config.extra.repo | json_encode | safe }}>Star on GitHub</a></p>
 </section>
 {% endblock content %}

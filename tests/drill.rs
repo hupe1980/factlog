@@ -123,9 +123,16 @@ async fn drill(name: &str, endpoint: &str) {
         "{name}: the old writer was not deposed: {revived:?}"
     );
 
+    // Exercise the real store's multi-buffer upload outside the takeover timer.
+    assert_eq!(b.unmerged_segments() as u64, b.segments());
+    let maintenance = Instant::now();
+    assert_eq!(b.merge().await.unwrap(), Some((1, b.segments())));
+    let merged = maintenance.elapsed();
     let reader = ObjectJournal::open_read_only(store.clone(), prefix.as_str())
         .await
         .unwrap();
+    assert_eq!(reader.unmerged_segments(), 0);
+    assert_eq!(reader.head(), b.head());
     let mut seen: HashMap<String, u32> = HashMap::new();
     let mut records = reader.records().unwrap();
     while let Some(record) = records.next().await {
@@ -143,12 +150,13 @@ async fn drill(name: &str, endpoint: &str) {
     }
     assert!(!seen.contains_key("a-late"));
     println!(
-        "drill {name}: pass · {} acknowledged records in {} segments · A wrote {:.0} batches/s of {BATCH} · takeover {} ms (open {} ms) · old writer deposed",
+        "drill {name}: pass · {} acknowledged records in {} segments · A wrote {:.0} batches/s of {BATCH} · takeover {} ms (open {} ms) · old writer deposed · merge {} ms",
         acknowledged.len(),
         reader.segments(),
         batches as f64 / LOAD.as_secs_f64(),
         takeover.as_millis(),
         opened.as_millis(),
+        merged.as_millis(),
     );
 }
 

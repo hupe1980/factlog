@@ -248,3 +248,29 @@ fn an_outcome_for_nothing_owed_breaks_the_journal() {
         })
     ));
 }
+
+#[test]
+fn settlement_matches_identity_before_writing_any_outcome() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Journal::create(dir.path().join("a")).unwrap();
+    let mut b = Journal::create(dir.path().join("b")).unwrap();
+    a.append(owing("k", "other", &["a", "b", "c"])).unwrap();
+    let head = b.append(owing("k", "original", &["a", "b", "c"])).unwrap();
+    let owed = b.owed();
+    for outcome in [Outcome::Delivered, Outcome::Abandoned] {
+        for index in 0..3 {
+            let mut items = owed.clone();
+            items[index] = a.owed()[index].clone();
+            assert!(matches!(
+                b.settle_all(items.into_iter().map(|o| (o, outcome))),
+                Err(Error::NotOwed { .. })
+            ));
+            assert_eq!(b.head(), head);
+            assert_eq!(b.owed(), owed);
+        }
+    }
+    drop(b);
+    let mut reopened = Journal::open(dir.path().join("b")).unwrap();
+    reopened.settle(&owed[0], Outcome::Delivered).unwrap();
+    assert_eq!(reopened.owed(), owed[1..]);
+}

@@ -104,6 +104,6 @@ pub struct LocalTransport {
 impl Transport for LocalTransport {
     async fn send(&self, to: u64, _address: &str, message: Vec<u8>) -> io::Result<Vec<u8>> {
         let node = self.network.route(self.from, to)?;
-        Ok(node.handle(&message).await)
+        Ok(node.handle(message).await)
     }
 }

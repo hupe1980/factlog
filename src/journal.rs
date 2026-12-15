@@ -18,7 +18,7 @@ use crate::{
     record,
     snapshot::{self, KEEP_SNAPSHOTS},
     time,
-    verify::{self, Chain, Line, LineReader, Replay, Verified},
+    verify::{self, Chain, Line, LineReader, Replay},
 };
 
 const JOURNAL: &str = "journal.jsonl";
@@ -125,7 +125,7 @@ impl OpenOptions {
     ///
     /// As [`Journal::open`].
     pub fn open(self, dir: impl AsRef<Path>) -> Result<Journal, Error> {
-        Journal::open_with(dir.as_ref(), &self)
+        Journal::open_with(dir.as_ref(), &self, None)
     }
 
     /// Opens a journal from its bytes, read-only: a copy, a download, a backup. It verifies
@@ -217,7 +217,7 @@ enum Backing {
     Dir {
         dir: PathBuf,
         file: File,
-        _lock: Option<File>,
+        _lock: Option<Arc<File>>,
     },
     /// The bytes of a copy: read-only.
     Bytes(Vec<u8>),
@@ -277,7 +277,11 @@ impl Journal {
         Journal::options().read_only(true).open(dir)
     }
 
-    fn open_with(dir: &Path, options: &OpenOptions) -> Result<Journal, Error> {
+    pub(crate) fn open_with(
+        dir: &Path,
+        options: &OpenOptions,
+        owner: Option<Arc<File>>,
+    ) -> Result<Journal, Error> {
         let path = dir.join(JOURNAL);
         let exists = path.try_exists().map_err(Error::io(&path))?;
         match options.create {
@@ -294,7 +298,10 @@ impl Journal {
         let lock = if options.read_only {
             None
         } else {
-            Some(lock(dir)?)
+            Some(match owner {
+                Some(guard) => guard,
+                None => lock(dir)?,
+            })
         };
         let file = if options.read_only {
             File::open(&path)
@@ -360,7 +367,7 @@ impl Journal {
         } else {
             options.trust_set()
         };
-        let (mut verified, mut end, mut replay, mut index) = match &backing {
+        let (mut replay, mut end, mut dropped_bytes, mut index) = match &backing {
             Backing::Dir { dir, file, .. } => {
                 scan_indexed(file, &trust).map_err(|e| with_path(e, &dir.join(JOURNAL)))?
             }
@@ -372,9 +379,10 @@ impl Journal {
         }
         // A trusting reader, or a signing writer of a signed journal, ends at the last
         // signature: later records were never acknowledged by a trusted writer.
-        let left_out = if signed_cut(options, read_only, signed, verified.unsigned) {
-            cut_at_seal(&mut replay, &mut verified, &mut end, &mut index);
-            verified.unsigned
+        let unsigned = replay.unsigned();
+        let left_out = if signed_cut(options, read_only, signed, unsigned) {
+            cut_at_seal(&mut replay, &mut dropped_bytes, &mut end, &mut index);
+            unsigned
         } else {
             0
         };
@@ -383,11 +391,11 @@ impl Journal {
             clock: Arc::clone(&options.clock),
             read_only,
             poisoned: false,
-            head: verified.head,
-            term: verified.term,
+            head: replay.chain.head,
+            term: replay.chain.term,
             end,
             index,
-            dropped_bytes: verified.dropped_bytes,
+            dropped_bytes,
             spool: Spool::new(spool, read_only),
             ledger: replay.ledger.take().unwrap_or_default(),
             key: if read_only { None } else { options.key.clone() },
@@ -719,41 +727,47 @@ impl Journal {
                 head: self.head.seq,
             });
         }
-        if seq == 0 {
-            return Ok(Records {
-                journal: self,
-                lines: LineReader::new(self.reader_at(0)?),
-                chain: Chain::EMPTY,
-                done: false,
-            });
-        }
-        let entry = self.entry(seq)?;
-        let mut lines = LineReader::new(self.reader_at(entry.offset)?);
-        let changed = Error::Broken {
-            seq,
-            reason: Reason::Changed,
-        };
-        let Line::Complete(line) = lines.next_line()? else {
-            return Err(changed);
-        };
-        let digest = Digest::of(line);
-        let parsed = record::parse(&line[..line.len() - 1]).map_err(|_| Error::Broken {
-            seq,
-            reason: Reason::Changed,
-        })?;
-        if digest.tag() != entry.tag || parsed.seq != seq {
-            return Err(changed);
-        }
-        let chain = Chain {
-            head: Head { seq, digest },
-            term: parsed.term,
-        };
+        let anchor = self.anchor(seq)?;
+        let source = self.reader_at(anchor.map_or(0, |entry| entry.offset))?;
+        let cursor = Cursor::new(source, seq, anchor)?;
         Ok(Records {
             journal: self,
-            lines,
-            chain,
+            cursor,
             done: false,
         })
+    }
+
+    fn anchor(&self, seq: u64) -> Result<Option<Entry>, Error> {
+        if seq == 0 {
+            Ok(None)
+        } else {
+            self.entry(seq).map(Some)
+        }
+    }
+
+    pub(crate) fn tag(&self, seq: u64) -> Result<[u8; 8], Error> {
+        Ok(self.entry(seq)?.tag)
+    }
+
+    /// Open a separate descriptor under the state lock. Seek, read and hash
+    /// the checkpoint only after releasing that lock.
+    #[cfg(feature = "raft")]
+    pub(crate) fn pin_after(&self, seq: u64) -> Result<Option<Pinned>, Error> {
+        if seq == self.head.seq {
+            return Ok(None);
+        }
+        let anchor = self.anchor(seq)?;
+        let Backing::Dir { dir, .. } = &self.backing else {
+            return Err(Error::ReadOnly);
+        };
+        let path = dir.join(JOURNAL);
+        let file = File::open(&path).map_err(Error::io(&path))?;
+        Ok(Some(Pinned {
+            file,
+            end: self.end,
+            seq,
+            anchor,
+        }))
     }
 
     fn entry(&self, seq: u64) -> Result<Entry, Error> {
@@ -893,7 +907,7 @@ fn write_at(file: &mut File, end: u64, buf: &[u8], fail: bool) -> io::Result<()>
     file.write_all(buf)
 }
 
-fn lock(dir: &Path) -> Result<File, Error> {
+pub(crate) fn lock(dir: &Path) -> Result<Arc<File>, Error> {
     let path = dir.join(LOCK);
     let file = fsutil::private()
         .read(true)
@@ -906,7 +920,7 @@ fn lock(dir: &Path) -> Result<File, Error> {
     // it execs: a lock released a moment ago can still be held. Retry for up to 100 ms.
     for _ in 0..20 {
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Arc::new(file)),
             Err(TryLockError::WouldBlock) => {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -972,27 +986,67 @@ fn snapshot_files(dir: &Path) -> Result<Vec<(u64, PathBuf)>, Error> {
     Ok(files)
 }
 
-/// The records of a journal in order; see [`Journal::records`].
-///
-/// Each line is hashed again and checked against its link and against what the open
-/// verified, so a file changed after the open fails instead of yielding forged records.
-pub struct Records<'a> {
-    journal: &'a Journal,
-    lines: LineReader<Box<dyn Read + 'a>>,
-    chain: Chain,
-    done: bool,
+#[cfg(feature = "raft")]
+pub(crate) struct Pinned {
+    file: File,
+    end: u64,
+    seq: u64,
+    anchor: Option<Entry>,
 }
 
-impl fmt::Debug for Records<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Records")
-            .field("next", &(self.chain.head.seq + 1))
-            .finish_non_exhaustive()
+#[cfg(feature = "raft")]
+impl Pinned {
+    pub(crate) fn open(mut self) -> Result<Cursor<io::Take<File>>, Error> {
+        let start = self.anchor.map_or(0, |entry| entry.offset);
+        self.file.seek(SeekFrom::Start(start))?;
+        Cursor::new(self.file.take(self.end - start), self.seq, self.anchor)
     }
 }
 
-impl Records<'_> {
-    fn read(&mut self, seq: u64) -> Result<Record, Error> {
+/// One bounded decoder shared by borrowed journals and pinned Raft prefixes.
+pub(crate) struct Cursor<R> {
+    lines: LineReader<R>,
+    chain: Chain,
+}
+
+impl<R: Read> Cursor<R> {
+    fn new(source: R, seq: u64, anchor: Option<Entry>) -> Result<Self, Error> {
+        let mut lines = LineReader::new(source);
+        let Some(entry) = anchor else {
+            return Ok(Self {
+                lines,
+                chain: Chain::EMPTY,
+            });
+        };
+        let changed = || Error::Broken {
+            seq,
+            reason: Reason::Changed,
+        };
+        let Line::Complete(line) = lines.next_line()? else {
+            return Err(changed());
+        };
+        let digest = Digest::of(line);
+        let parsed = record::parse(&line[..line.len() - 1]).map_err(|_| changed())?;
+        if digest.tag() != entry.tag || parsed.seq != seq {
+            return Err(changed());
+        }
+        let chain = Chain {
+            head: Head { seq, digest },
+            term: parsed.term,
+        };
+        Ok(Self { lines, chain })
+    }
+
+    pub(crate) fn seq(&self) -> u64 {
+        self.chain.head.seq
+    }
+
+    pub(crate) fn read(
+        &mut self,
+        end: Head,
+        tag: impl FnOnce(u64) -> Result<[u8; 8], Error>,
+    ) -> Result<Record, Error> {
+        let seq = self.seq() + 1;
         let changed = Error::Broken {
             seq,
             reason: Reason::Changed,
@@ -1001,10 +1055,10 @@ impl Records<'_> {
             return Err(changed);
         };
         let (parsed, digest) = self.chain.accept(line)?;
-        let expected = if seq == self.journal.head.seq {
-            digest == self.journal.head.digest
+        let expected = if seq == end.seq {
+            digest == end.digest
         } else {
-            self.journal.entry(seq)?.tag == digest.tag()
+            tag(seq)? == digest.tag()
         };
         if !expected {
             return Err(changed);
@@ -1013,20 +1067,40 @@ impl Records<'_> {
     }
 }
 
+/// The records of a journal in order; see [`Journal::records`].
+///
+/// Each line is hashed again and checked against its link and against what the open
+/// verified, so a file changed after the open fails instead of yielding forged records.
+pub struct Records<'a> {
+    journal: &'a Journal,
+    cursor: Cursor<Box<dyn Read + 'a>>,
+    done: bool,
+}
+
+impl fmt::Debug for Records<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Records")
+            .field("next", &(self.cursor.seq() + 1))
+            .finish_non_exhaustive()
+    }
+}
+
 impl Iterator for Records<'_> {
     type Item = Result<Record, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done || self.chain.head.seq >= self.journal.head.seq {
+        if self.done || self.cursor.seq() >= self.journal.head.seq {
             return None;
         }
-        let result = self.read(self.chain.head.seq + 1);
+        let result = self
+            .cursor
+            .read(self.journal.head, |seq| self.journal.tag(seq));
         self.done = result.is_err();
         Some(result)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let left = usize::try_from(self.journal.head.seq - self.chain.head.seq).ok();
+        let left = usize::try_from(self.journal.head.seq - self.cursor.seq()).ok();
         (0, left)
     }
 }
@@ -1044,36 +1118,31 @@ impl OpenOptions {
 }
 
 /// Scans a whole journal and indexes every record.
-fn scan_indexed(
-    reader: impl Read,
-    trust: &Trust,
-) -> Result<(Verified, u64, Replay, Vec<Entry>), Error> {
+fn scan_indexed(reader: impl Read, trust: &Trust) -> Result<(Replay, u64, u64, Vec<Entry>), Error> {
     let mut index = Vec::new();
-    let (verified, end, replay) = verify::scan(reader, trust.clone(), |offset, _, digest| {
+    let (replay, end, dropped_bytes) = verify::scan(reader, trust.clone(), |offset, _, digest| {
         index.push(Entry {
             offset,
             tag: digest.tag(),
         });
     })?;
-    Ok((verified, end, replay, index))
+    Ok((replay, end, dropped_bytes, index))
 }
 
 /// Ends a scanned journal at its last signature: index, end, head and owed deliveries.
 fn cut_at_seal(
     replay: &mut Replay,
-    verified: &mut Verified,
+    dropped_bytes: &mut u64,
     end: &mut u64,
     index: &mut Vec<Entry>,
 ) {
     let seal = replay.cut();
     let keep = usize::try_from(seal.head.seq).unwrap_or(usize::MAX);
     if let Some(entry) = index.get(keep) {
-        verified.dropped_bytes += *end - entry.offset;
+        *dropped_bytes += *end - entry.offset;
         *end = entry.offset;
     }
     index.truncate(keep);
-    verified.head = seal.head;
-    verified.term = seal.term;
 }
 
 /// Whether the open ends the journal at the last trusted signature.

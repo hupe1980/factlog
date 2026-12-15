@@ -3,9 +3,8 @@
 // openraft's network factory is async; creating a client does not wait for anything.
 #![allow(clippy::unused_async_trait_impl)]
 
-use std::{future::Future, io, io::Cursor, sync::Arc};
+use std::{future::Future, io, sync::Arc};
 
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use openraft::{
     alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf},
     error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable},
@@ -42,13 +41,15 @@ pub trait Transport: Send + Sync + 'static {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) enum Request {
     Append(AppendEntriesRequest<TypeConfig>),
     Vote(VoteRequest<TypeConfig>),
     Snapshot {
         vote: VoteOf<TypeConfig>,
         meta: SnapshotMetaOf<TypeConfig>,
-        data: String,
+        head: crate::Head,
+        len: u64,
     },
     /// A follower asks the leader for a read index (openraft's `ReadIndex`).
     ReadIndex,
@@ -101,13 +102,25 @@ impl Request {
                 bytes.len()
             ));
         }
-        serde_json::from_slice(bytes).map_err(|e| format!("not a factlog raft message: {e}"))
-    }
-
-    pub(crate) fn snapshot_data(data: &str) -> Result<Vec<u8>, String> {
-        BASE64
-            .decode(data)
-            .map_err(|e| format!("snapshot data: {e}"))
+        let mut values = serde_json::Deserializer::from_slice(bytes).into_iter::<Request>();
+        let request = values
+            .next()
+            .ok_or("empty Raft message")?
+            .map_err(|e| format!("not a factlog raft message: {e}"))?;
+        let tail = &bytes[values.byte_offset()..];
+        match &request {
+            Self::Snapshot { len, .. } => {
+                if tail
+                    .strip_prefix(b"\n")
+                    .is_none_or(|body| body.len() as u64 != *len)
+                {
+                    return Err("invalid snapshot length or delimiter".into());
+                }
+            }
+            _ if !tail.is_empty() => return Err("unexpected trailing data".into()),
+            _ => {}
+        }
+        Ok(request)
     }
 }
 
@@ -141,9 +154,13 @@ pub(crate) struct Client<T> {
 
 impl<T: Transport> Client<T> {
     async fn call(&self, request: &Request) -> Result<Response, RPCError<TypeConfig>> {
+        self.send(encode(request)).await
+    }
+
+    async fn send(&self, message: Vec<u8>) -> Result<Response, RPCError<TypeConfig>> {
         let answer = self
             .transport
-            .send(self.target, &self.address, encode(request))
+            .send(self.target, &self.address, message)
             .await
             .map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
         serde_json::from_slice(&answer).map_err(|e| RPCError::Network(NetworkError::new(&e)))
@@ -159,7 +176,7 @@ fn unexpected(response: &Response) -> RPCError<TypeConfig> {
 }
 
 impl<T: Transport> RaftNetworkV2<TypeConfig> for Client<T> {
-    type SnapshotData = Cursor<Vec<u8>>;
+    type SnapshotData = super::store::Image;
 
     async fn append_entries(
         &mut self,
@@ -187,15 +204,25 @@ impl<T: Transport> RaftNetworkV2<TypeConfig> for Client<T> {
         &mut self,
         vote: VoteOf<TypeConfig>,
         snapshot: SnapshotOf<TypeConfig, Self::SnapshotData>,
-        _cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let request = Request::Snapshot {
-            vote,
-            meta: snapshot.meta,
-            data: BASE64.encode(snapshot.snapshot.into_inner()),
+        let transfer = async {
+            let message = encode_image(vote, snapshot)
+                .await
+                .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+            self.send(message).await
         };
-        match self.call(&request).await {
+        let result =
+            match futures_util::future::select(std::pin::pin!(cancel), std::pin::pin!(transfer))
+                .await
+            {
+                futures_util::future::Either::Left((closed, _)) => {
+                    return Err(StreamingError::Closed(closed));
+                }
+                futures_util::future::Either::Right((result, _)) => result,
+            };
+        match result {
             Ok(Response::Snapshot(result)) => Ok(result),
             Ok(other) => Err(StreamingError::Network(NetworkError::new(
                 &io::Error::other(match other {
@@ -206,5 +233,180 @@ impl<T: Transport> RaftNetworkV2<TypeConfig> for Client<T> {
             Err(RPCError::Unreachable(e)) => Err(StreamingError::Unreachable(e)),
             Err(e) => Err(StreamingError::Network(NetworkError::new(&e))),
         }
+    }
+}
+
+/// A local sample of the space a full-history snapshot would use now.
+/// Metadata, terms and journal length can change before the next transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotSize {
+    /// Last record included in this sample.
+    pub head: crate::Head,
+    /// Exact bytes of the journal prefix to stage on disk.
+    pub journal_bytes: u64,
+    /// Bytes in one transport message, including the snapshot header.
+    pub message_bytes: u64,
+}
+
+impl SnapshotSize {
+    /// Whether this sample fits both the given transport limit (bytes) and
+    /// [`MAX_MESSAGE_BYTES`]. Exclude any host framing from the available limit.
+    #[must_use]
+    pub fn fits_in(self, transport_limit: usize) -> bool {
+        self.message_bytes <= transport_limit.min(MAX_MESSAGE_BYTES) as u64
+    }
+}
+
+// One OpenRaft request. The compact header ends in LF and the remaining
+// bytes are the pinned journal, with no second encoding or length prefix.
+pub(super) fn snapshot_header(
+    vote: VoteOf<TypeConfig>,
+    meta: SnapshotMetaOf<TypeConfig>,
+    head: crate::Head,
+    len: u64,
+) -> io::Result<(Vec<u8>, SnapshotSize)> {
+    let mut header = serde_json::to_vec(&Request::Snapshot {
+        vote,
+        meta,
+        head,
+        len,
+    })?;
+    header.push(b'\n');
+    let message_bytes = len
+        .checked_add(header.len() as u64)
+        .ok_or_else(|| io::Error::other("snapshot size overflow"))?;
+    Ok((
+        header,
+        SnapshotSize {
+            head,
+            journal_bytes: len,
+            message_bytes,
+        },
+    ))
+}
+
+pub(super) async fn encode_image(
+    vote: VoteOf<TypeConfig>,
+    snapshot: SnapshotOf<TypeConfig, super::store::Image>,
+) -> io::Result<Vec<u8>> {
+    let mut image = snapshot.snapshot;
+    let (mut message, size) = snapshot_header(vote, snapshot.meta, image.head, image.len)?;
+    if !size.fits_in(MAX_MESSAGE_BYTES) {
+        return Err(io::Error::other(format!(
+            "snapshot needs {} bytes, limit is {MAX_MESSAGE_BYTES}",
+            size.message_bytes
+        )));
+    }
+    let end = usize::try_from(size.message_bytes).map_err(io::Error::other)?;
+    message
+        .try_reserve_exact(end - message.len())
+        .map_err(io::Error::other)?;
+    while message.len() < end {
+        let start = message.len();
+        message.resize(end.min(start + 128 * 1024), 0);
+        image.reader.read_exact(&mut message[start..])?;
+        tokio::task::yield_now().await;
+    }
+    Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Head, raft::store::Image};
+
+    fn vote() -> VoteOf<TypeConfig> {
+        VoteOf::<TypeConfig>::new(1, 1)
+    }
+
+    #[tokio::test]
+    async fn snapshot_capacity_includes_metadata_and_exact_bytes() {
+        for bytes in [vec![], b"{}\n{}\n".to_vec(), vec![42; 129 * 1024]] {
+            let meta = SnapshotMetaOf::<TypeConfig>::default();
+            let head = Head::EMPTY;
+            let (header, size) =
+                snapshot_header(vote(), meta.clone(), head, bytes.len() as u64).unwrap();
+            let image = Image::buffered(bytes.clone(), head);
+            let message = encode_image(
+                vote(),
+                SnapshotOf::<TypeConfig, Image> {
+                    meta,
+                    snapshot: image,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(size.message_bytes, message.len() as u64);
+            assert_eq!(&message[header.len()..], bytes);
+            assert!(size.fits_in(message.len()));
+            assert!(!size.fits_in(message.len() - 1));
+            assert!(matches!(
+                Request::decode(&message),
+                Ok(Request::Snapshot { .. })
+            ));
+        }
+        let header = |len| {
+            snapshot_header(
+                vote(),
+                SnapshotMetaOf::<TypeConfig>::default(),
+                Head::EMPTY,
+                len,
+            )
+        };
+        assert!(
+            !header(MAX_MESSAGE_BYTES as u64)
+                .unwrap()
+                .1
+                .fits_in(usize::MAX)
+        );
+        assert!(header(u64::MAX).is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_preparation_is_interruptible_and_checks_size_first() {
+        use futures_util::FutureExt;
+        // An empty reader would fail immediately if preparation tried to read.
+        let snapshot = |len, bytes| SnapshotOf::<TypeConfig, Image> {
+            meta: SnapshotMetaOf::<TypeConfig>::default(),
+            snapshot: Image {
+                len,
+                ..Image::buffered(bytes, Head::EMPTY)
+            },
+        };
+        let oversized = snapshot(MAX_MESSAGE_BYTES as u64, Vec::new());
+        let err = encode_image(vote(), oversized).await.unwrap_err();
+        assert_ne!(err.kind(), io::ErrorKind::UnexpectedEof);
+        // Only the first block exists. Cancellation can win before the next read.
+        let partial = snapshot(256 * 1024, vec![0; 128 * 1024]);
+        assert!(encode_image(vote(), partial).now_or_never().is_none());
+    }
+
+    #[test]
+    fn ambiguous_snapshot_boundaries_are_rejected() {
+        let (header, _) = snapshot_header(
+            vote(),
+            SnapshotMetaOf::<TypeConfig>::default(),
+            Head::EMPTY,
+            2,
+        )
+        .unwrap();
+        for suffix in [b"".as_slice(), b"x", b"xyz"] {
+            let mut bytes = header.clone();
+            bytes.extend_from_slice(suffix);
+            assert!(Request::decode(&bytes).is_err());
+        }
+        let mut legacy: serde_json::Value = serde_json::from_slice(&header).unwrap();
+        let fields = legacy["Snapshot"].as_object_mut().unwrap();
+        fields.remove("len");
+        fields.insert("data".into(), "eHg=".into());
+        assert!(Request::decode(&encode(&legacy)).is_err());
+        let mut missing = header;
+        missing.pop();
+        missing.extend_from_slice(b"xx");
+        assert!(Request::decode(&missing).is_err());
+        let mut ordinary = encode(&Request::ReadIndex);
+        assert!(Request::decode(&ordinary).is_ok());
+        ordinary.extend_from_slice(b"\nbody");
+        assert!(Request::decode(&ordinary).is_err());
     }
 }

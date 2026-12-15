@@ -310,6 +310,10 @@ impl Signers {
         }
     }
 
+    pub(crate) fn into_keys(self) -> Vec<PublicKey> {
+        self.keys
+    }
+
     pub(crate) fn keys(&self) -> &[PublicKey] {
         &self.keys
     }

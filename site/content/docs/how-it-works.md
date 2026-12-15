@@ -4,25 +4,18 @@ description = "The ideas behind factlog: decided facts instead of commands, a SH
 weight = 20
 +++
 
-## Facts, not commands
+## What does factlog store?
 
-Many services keep a log of **commands** (“reserve seats for u-17”) and rebuild their
-state by executing them again. Replaying a command decides again, against today's rules,
-prices and clocks. Fix a rule, and last year's books change.
-
-factlog keeps **decided facts** (“3 seats were granted to u-17 at 10:02, at this price”).
-A fact carries everything the fold needs; folding never decides. A dispute from years ago
-replays exactly as it ran, and correcting a rule changes only what you decide next.
-
-factlog never interprets your bodies: a record is a kind and bytes. Your fold gives them
-meaning.
+Store the decision and the values needed to rebuild state. For example, record
+the number of seats granted and the agreed price. Replay can then use that
+price even after the pricing rules change.
 
 ## The chain
 
 The journal is a file of JSON lines, one record per line:
 
 ```json
-{"v":1,"seq":2,"term":1,"time":"2026-12-01T10:02:00.000Z","kind":"seats.granted","prev":"3f66a443…","json":{"user":"u-17","seats":3}}
+{"v":1,"seq":2,"term":1,"time":"2026-12-01T10:02:00.000Z","kind":"seats.granted","prev":"3f66a443…","json":{"seats":3}}
 ```
 
 `prev` is the SHA-256 of the previous line's exact bytes, including its newline. Change
@@ -34,7 +27,7 @@ readers can never disagree on what a line says.
 
 ## What a chain cannot prove
 
-A chain shows that nothing **before** the last record changed. It cannot show that
+A chain detects a change that leaves the next link inconsistent. It cannot show that
 nothing was **cut** from the end, or that the last record itself is unchanged: no later
 link covers it. A journal missing its last record looks exactly like one that was never
 longer, which is also what a crash mid-write leaves.
@@ -59,11 +52,10 @@ replays only what follows it. A snapshot is a cache: the journal stays the recor
 | | File | Object store | Raft group |
 |---|---|---|---|
 | One writer by | an OS file lock | create-only writes the store decides | the Raft election |
-| Survives | crashes of the process | the death of the writing instance | the death of a node or the network splitting |
+| Survives | crashes of the process | the death of the writing instance | one of three nodes down with a connected majority |
 | Takeover | restart | open on another instance | automatic |
 
-factlog has **no replication protocol of its own**. Home-made failover is where systems
-lose acknowledged writes or keep writing after being replaced. On an object store, a
+On an object store, a
 create-only conditional write decides the one writer; in a Raft group, openraft does. See
 [Object store](@/docs/object-store.md) and [Raft](@/docs/raft.md).
 
