@@ -44,9 +44,17 @@ async fn a_down_voter_is_logged_a_few_times_and_catches_up_promptly() {
     let idle = tasks.num_alive_tasks();
     let dir = tempfile::tempdir().unwrap();
     let network = LocalNetwork::new();
+    // Keep the leader stable while measuring retry backoff on slow disks.
+    // The separate failover drill exercises short elections.
+    let options = RaftJournal::options().timing(
+        Duration::from_millis(100),
+        (Duration::from_secs(2), Duration::from_secs(4)),
+    );
     let mut nodes = Vec::new();
     for id in 1..=3 {
-        let node = RaftJournal::open(id, dir.path().join(id.to_string()), network.transport(id))
+        let node = options
+            .clone()
+            .open(id, dir.path().join(id.to_string()), network.transport(id))
             .await
             .unwrap();
         network.add(&node);
@@ -91,13 +99,14 @@ async fn a_down_voter_is_logged_a_few_times_and_catches_up_promptly() {
     let logged = warnings.load(Ordering::Relaxed) - before;
     let late = logged - early;
 
-    let node = RaftJournal::open(
-        down,
-        dir.path().join(down.to_string()),
-        network.transport(down),
-    )
-    .await
-    .unwrap();
+    let node = options
+        .open(
+            down,
+            dir.path().join(down.to_string()),
+            network.transport(down),
+        )
+        .await
+        .unwrap();
     network.add(&node);
     let healed = Instant::now();
     let target = leader.head();
