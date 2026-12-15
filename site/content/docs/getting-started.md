@@ -1,7 +1,9 @@
 +++
-title = "Getting started"
-description = "Install factlog, append your first facts, fold them back into state, publish the head and verify the journal from the command line, in five minutes."
+title = "Create and verify a Rust audit log"
+description = "Install factlog, append two JSON records and verify the journal against an independently saved head."
 weight = 10
+[extra]
+nav = "Getting started"
 +++
 
 ## Install
@@ -9,10 +11,10 @@ weight = 10
 Use Rust 1.89 or newer. The default file backend needs no feature flags.
 
 ```sh
-cargo install factlog --version 0.5.0 --locked
+cargo install factlog --version 0.6.0 --locked
 cargo new first-journal
 cd first-journal
-cargo add factlog@0.5
+cargo add factlog@0.6
 ```
 
 For a disposable run, use `cargo run --example quickstart` in the

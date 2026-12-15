@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.0 (2026-12-15)
+
+- Add the optional `transparency` feature for RFC 9162 inclusion and consistency
+  proofs on file, object-store and Raft journals. Version 1 records and signed
+  heads are unchanged.
+- Sign Ed25519 checkpoints with a persistent `Publisher`. The CLI initializes
+  its state directory once with `checkpoint --init` and checks each extension.
+- Export a record and a detached C2SP proof with `prove record` and
+  `prove detached`. Verify offline with `verify-proof` and an optional witness quorum.
+- Wait for Raft storage workers during shutdown so the journal lock is released
+  when the last node and reader handles are dropped.
+
 ## 0.5.0 (2026-12-15)
 
 ### Upgrade

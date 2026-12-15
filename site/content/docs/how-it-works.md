@@ -1,7 +1,9 @@
 +++
-title = "How it works"
-description = "The ideas behind factlog: decided facts instead of commands, a SHA-256 hash chain anyone can check, published heads, signatures, and failover without a replication protocol of its own."
+title = "How hash chains detect changes"
+description = "See how SHA-256 links, published heads and Ed25519 signatures expose changed records and missing history."
 weight = 20
+[extra]
+nav = "How it works"
 +++
 
 ## What does factlog store?
@@ -37,9 +39,9 @@ the writer cannot rewrite it, and [`check`](https://docs.rs/factlog/latest/factl
 against it later: a shorter journal is *truncated*, a different record at that position
 is *forked*.
 
-A chain is also not a signature. Anyone who can write the file can append well-chained
-records, or rewrite the whole chain. [Signing](@/docs/signing.md) closes the first;
-publishing heads closes the second.
+Anyone with write access can recompute the chain. [Trust a signing key](@/docs/signing.md)
+to authenticate the writer. Use a [Merkle proof](@/docs/transparency.md) to
+verify one record against a signed checkpoint without replaying the journal.
 
 ## State, snapshots and the fold
 

@@ -1,14 +1,16 @@
 +++
-title = "Signing"
-description = "Sign every append with Ed25519 so readers never see records written without the key; key handling, trusted readers, crash and downgrade behaviour, rotation, and signing your own messages."
+title = "Sign and verify records with Ed25519"
+description = "Authenticate journal writers, pin trusted keys and rotate signing keys without losing access to earlier records."
 weight = 50
+[extra]
+nav = "Signing"
 +++
 
 ## Why sign
 
-A chain proves that nothing was changed, not **who** wrote it. Anyone who can write the
-journal's storage can append well-chained records: a forged fact, or a forged outcome
-that silently drops an owed delivery. Signing closes that.
+A writer with storage access can recompute the chain or append a forged
+delivery outcome. Pin the writer's public key to accept only signed history.
+Keep a [published head](@/docs/cli.md) to detect rollback.
 
 ## Keys
 

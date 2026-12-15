@@ -103,7 +103,7 @@ impl SigningKey {
         self.signed(&snapshot_message(head, state))
     }
 
-    fn signed(&self, message: &[u8]) -> Signature {
+    pub(crate) fn signed(&self, message: &[u8]) -> Signature {
         Signature(self.0.sign(message).to_bytes())
     }
 }
@@ -167,7 +167,7 @@ impl PublicKey {
     }
 
     /// Strict Ed25519 verification: small-order keys and non-canonical signatures fail.
-    fn verifies(&self, message: &[u8], signature: &Signature) -> bool {
+    pub(crate) fn verifies(&self, message: &[u8], signature: &Signature) -> bool {
         ed25519_dalek::VerifyingKey::from_bytes(&self.0).is_ok_and(|key| {
             key.verify_strict(message, &ed25519_dalek::Signature::from_bytes(&signature.0))
                 .is_ok()

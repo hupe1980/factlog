@@ -4,6 +4,7 @@
 //! to the previous line by its SHA-256 digest. Keep a head outside the journal to
 //! detect a rewritten or shortened history. Use [`Verifier::exact_head`] to check
 //! a stopped backup or [`Verifier::head`] to allow later appends.
+//! Enable `transparency` to prove one record offline with a signed Merkle root.
 //!
 //! ```
 //! # fn main() -> Result<(), factlog::Error> {
@@ -45,7 +46,7 @@
 //!   [`Journal::signers`] names the keys that signed. The same key signs your own
 //!   messages ([`SigningKey::sign`]); none passes for a journal signature.
 //! - **Erasure that holds.** Bytes that name a person go to the [`Spool`]; the record keeps
-//!   a salted [`SpoolRef`] that reveals nothing once the entry is erased.
+//!   a salted [`SpoolRef`]. Erase the spool entry when the bytes are no longer needed.
 //!
 //! # Features
 //!
@@ -53,6 +54,7 @@
 //! |---|---|
 //! | (default) | the file [`Journal`] and everything above |
 //! | `object-store` | `object::ObjectJournal`: the journal in S3, GCS, Azure or any `object_store` store, with failover by conditional writes |
+//! | `transparency` | RFC 9162 proofs, signed checkpoints and witness verification |
 //! | `raft` | `raft::RaftJournal`: the journal replicated by a Raft group through openraft; you bring the transport |
 //!
 //! Guides, the byte-exact record format and its test vectors are on the
@@ -75,6 +77,8 @@ mod record;
 mod snapshot;
 mod spool;
 mod time;
+#[cfg(feature = "transparency")]
+pub mod transparency;
 mod verify;
 
 pub use digest::Digest;

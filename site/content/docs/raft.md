@@ -1,7 +1,9 @@
 +++
-title = "Raft group"
-description = "Replicate a factlog journal across three or five nodes with openraft: bring your own transport, byte-identical journals on every node, and automatic leader election."
+title = "Raft replication and recovery"
+description = "Replicate a journal across three or five voters with openraft. Configure transport, monitor quorum health and recover a node."
 weight = 80
+[extra]
+nav = "Raft group"
 +++
 
 ## When to use it
@@ -11,7 +13,7 @@ commit with two of three or three of five voters. Each node stores the full
 journal. You supply an authenticated transport.
 
 ```sh
-cargo add factlog@0.5 --features raft
+cargo add factlog@0.6 --features raft
 ```
 
 ```rust
@@ -32,7 +34,7 @@ Upgrade all voters and learners together. Keep the group stopped while replacing
 
 1. Pause writes. Wait for every voter to reach the same head with `catch_up`.
    Save that head outside the group, along with the outstanding delivery IDs.
-2. Shut down the group and drop all node handles. Preserve each complete
+2. Await `shutdown()` and drop all node handles and paused readers. Preserve each complete
    node directory separately. Use the same node IDs, signing configuration
    and membership when restarting. Never initialize an existing group again.
 3. Upgrade every process. Start the nodes, wait for `catch_up` and compare
@@ -140,6 +142,15 @@ Both paths decode one record at a time outside the state lock. Local file reads
 are synchronous. Use a blocking worker for a long pass on an async service.
 Drop paused readers before reopening a directory. `records_after(seq)` collects
 the full interval into memory. For single-record lookups use `record(seq)`.
+
+## Prove an applied record
+
+Enable `transparency` alongside `raft` to [issue checkpoints and proofs](@/docs/transparency.md).
+Use the journal sequence as the proof position. A replicated batch can contain
+several records. A follower can be behind, so use `catch_up` first when you
+need a quorum barrier. Keep one protected publisher directory for the group.
+The node captures the applied roots under its state lock and releases the lock
+before signing or syncing the publisher directory.
 
 ## Snapshots
 
@@ -331,38 +342,17 @@ openraft logs every vote at `INFO` under the target `openraft`. Filter it, for e
 with `RUST_LOG=info,openraft=warn`. A down voter costs two `WARN` lines per retry: about
 15 in its first minute, then 2 a minute. Alarm on `status()`, not on these lines.
 
-## Measured
+## How do I measure recovery?
 
-`just raft-drill` isolates the leader under load on three voters in one process.
-With 50 ms heartbeats and 150–300 ms election timeouts, two local runs took **612 ms and 630 ms**
-from isolation to the first acknowledgement by a survivor. Both surviving journals
-contained every acknowledged record exactly once (1,330 and 1,370 respectively). Repeat the drill on your
-hardware before setting a recovery objective. The storage tests also run openraft's
-conformance suite.
+| Command | What it checks |
+|---|---|
+| `just raft-drill` | Time from leader isolation to the next acknowledged write on a surviving voter |
+| `just raft-tls` | Interrupted snapshot transfer and recovery of a third voter over mutual TLS |
+| `just raft-replay` | First-record latency, 64 MiB replay time and concurrent write latency percentiles |
 
-The TLS drill starts two voters, waits for log purge and connects a fresh third
-voter. It drops a bulk transfer before dispatch, commits another write and
-checks the recovered snapshot, outstanding delivery and byte equality of all
-three signed journals. This covers loopback recovery within one process.
-Measure across your deployment network before setting timeouts.
-
-Run `just raft-replay` to measure first-record latency separately from full
-traversal. The sustained phase reads the same 64 MiB of payload twenty times
-while one local voter commits new records. It prints median pass time, write
-count and p50, p95 and p99 acknowledgement times. This isolates local storage
-and decoding costs. Test your own quorum and disk before choosing a latency
-budget.
-
-## Dependencies and policy
-
-The `raft` feature uses [OpenRaft](https://docs.rs/openraft/) with Tokio and
-Serde. Review the normal and build dependencies for your target, including
-your transport.
-
-```sh
-cargo tree --features raft --edges normal,build
-cargo deny --features raft --exclude-dev check
-```
+Two local three-voter drills measured 612 ms and 630 ms to resume writes with
+50 ms heartbeats and 150–300 ms election timeouts. Repeat on your own hardware
+and network before setting a recovery objective.
 
 ## Tuning
 

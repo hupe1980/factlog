@@ -133,6 +133,19 @@ async fn drill(name: &str, endpoint: &str) {
         .unwrap();
     assert_eq!(reader.unmerged_segments(), 0);
     assert_eq!(reader.head(), b.head());
+    #[cfg(feature = "transparency")]
+    {
+        let size = reader.head().seq;
+        assert_eq!(reader.tree().size(), size);
+        assert_eq!(
+            reader.tree().root(size).unwrap(),
+            b.tree().root(size).unwrap()
+        );
+        assert_eq!(
+            a.tree().root(a.head().seq).unwrap(),
+            b.tree().root(a.head().seq).unwrap()
+        );
+    }
     let mut seen: HashMap<String, u32> = HashMap::new();
     let mut records = reader.records().unwrap();
     while let Some(record) = records.next().await {

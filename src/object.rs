@@ -225,6 +225,8 @@ pub struct ObjectJournal {
     merge_start: usize,
     term: u64,
     spool: ObjectSpool,
+    #[cfg(feature = "transparency")]
+    pub(crate) tree: crate::transparency::Tree,
     ledger: Ledger,
     key: Option<SigningKey>,
     trust: Trust,
@@ -331,6 +333,8 @@ impl ObjectJournal {
             merge_start: 0,
             term: 0,
             spool,
+            #[cfg(feature = "transparency")]
+            tree: crate::transparency::Tree::default(),
             ledger: Ledger::default(),
             trust: options.trust_set(),
             key: options.key.clone().filter(|_| !options.read_only),
@@ -638,6 +642,8 @@ impl ObjectJournal {
                     reason: Reason::Unsigned,
                 });
             }
+            #[cfg(feature = "transparency")]
+            self.tree.append_batch(&bytes);
             if piece.chunk {
                 self.merge_start = self.segments.len() + 1;
             }
@@ -833,6 +839,8 @@ impl ObjectJournal {
 
     fn commit(&mut self) {
         if let Some(pending) = self.pending.take() {
+            #[cfg(feature = "transparency")]
+            self.tree.append_batch(&pending.bytes);
             self.segments.push(Segment {
                 size: pending.bytes.len() as u64,
                 path: self.segment_path(pending.number),

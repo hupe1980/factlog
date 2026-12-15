@@ -1,12 +1,15 @@
 +++
 title = "CLI and auditing"
-description = "Verify a factlog journal from the command line or with standard tools: verify, head, owed, keygen and pubkey, exit codes, and checking links with sha256sum and jq."
+description = "Verify a Rust audit log, check a saved head, list pending deliveries and validate individual records with the factlog CLI."
 weight = 90
 +++
 
 ```sh
-cargo install factlog --version 0.5.0 --locked
+cargo install factlog --version 0.6.0 --locked
 ```
+
+For individual records, signed checkpoints and growth proofs, see
+[transparency commands](@/docs/transparency.md). Install the CLI with `--features transparency`.
 
 ## How do I verify a backup?
 
@@ -20,7 +23,7 @@ factlog verify data/journal --exact-head "$PUBLISHED_HEAD" --key "$PUBLIC_KEY"
 Omit `--key` for unsigned journals. Use `--head` instead of `--exact-head`
 when later appends are allowed.
 
-## Commands
+## Core commands
 
 ```text
 factlog verify <JOURNAL> [--json] [OPTIONS]

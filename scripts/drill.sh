@@ -42,4 +42,4 @@ for _ in $(seq 1 30); do
 done
 
 FACTLOG_DRILL="minio=http://127.0.0.1:9000;seaweedfs=http://127.0.0.1:8333" \
-  cargo test --release --features object-store --test drill -- --ignored --nocapture
+  cargo test --release --locked --features object-store,transparency --test drill -- --ignored --nocapture

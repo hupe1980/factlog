@@ -1,6 +1,6 @@
 +++
-title = "Owed deliveries"
-description = "A transactional outbox built into the journal: a decided fact and the deliveries it owes are written together, resumed after restarts and takeovers, and deduplicated by a stable id."
+title = "Transactional outbox and delivery retries"
+description = "Record a decision and its pending deliveries in one append. Resume after a restart and deduplicate retries by delivery ID."
 weight = 40
 [extra]
 nav = "Owed deliveries (outbox)"

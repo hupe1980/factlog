@@ -197,6 +197,8 @@ pub struct Journal {
     head: Head,
     term: u64,
     end: u64,
+    #[cfg(feature = "transparency")]
+    pub(crate) tree: crate::transparency::Tree,
     index: Vec<Entry>,
     dropped_bytes: u64,
     spool: Spool,
@@ -367,7 +369,7 @@ impl Journal {
         } else {
             options.trust_set()
         };
-        let (mut replay, mut end, mut dropped_bytes, mut index) = match &backing {
+        let (mut replay, mut end, mut dropped_bytes, mut scanned) = match &backing {
             Backing::Dir { dir, file, .. } => {
                 scan_indexed(file, &trust).map_err(|e| with_path(e, &dir.join(JOURNAL)))?
             }
@@ -381,7 +383,14 @@ impl Journal {
         // signature: later records were never acknowledged by a trusted writer.
         let unsigned = replay.unsigned();
         let left_out = if signed_cut(options, read_only, signed, unsigned) {
-            cut_at_seal(&mut replay, &mut dropped_bytes, &mut end, &mut index);
+            cut_at_seal(
+                &mut replay,
+                &mut dropped_bytes,
+                &mut end,
+                &mut scanned.entries,
+            );
+            #[cfg(feature = "transparency")]
+            scanned.tree.truncate(replay.chain.head.seq);
             unsigned
         } else {
             0
@@ -394,7 +403,9 @@ impl Journal {
             head: replay.chain.head,
             term: replay.chain.term,
             end,
-            index,
+            index: scanned.entries,
+            #[cfg(feature = "transparency")]
+            tree: scanned.tree,
             dropped_bytes,
             spool: Spool::new(spool, read_only),
             ledger: replay.ledger.take().unwrap_or_default(),
@@ -582,6 +593,8 @@ impl Journal {
             head = Head { seq, digest };
         }
         self.write(&buf)?;
+        #[cfg(feature = "transparency")]
+        self.tree.append_batch(&buf);
         self.index.extend(entries);
         self.ledger.commit(effects);
         if let Some(key) = &self.key {
@@ -1118,14 +1131,26 @@ impl OpenOptions {
 }
 
 /// Scans a whole journal and indexes every record.
-fn scan_indexed(reader: impl Read, trust: &Trust) -> Result<(Replay, u64, u64, Vec<Entry>), Error> {
-    let mut index = Vec::new();
-    let (replay, end, dropped_bytes) = verify::scan(reader, trust.clone(), |offset, _, digest| {
-        index.push(Entry {
-            offset,
-            tag: digest.tag(),
-        });
-    })?;
+#[derive(Default)]
+struct Scanned {
+    entries: Vec<Entry>,
+    #[cfg(feature = "transparency")]
+    tree: crate::transparency::Tree,
+}
+
+fn scan_indexed(reader: impl Read, trust: &Trust) -> Result<(Replay, u64, u64, Scanned), Error> {
+    let mut index = Scanned::default();
+    let (replay, end, dropped_bytes) =
+        verify::scan(reader, trust.clone(), |offset, _, digest, line| {
+            #[cfg(feature = "transparency")]
+            index.tree.append(line);
+            #[cfg(not(feature = "transparency"))]
+            let _ = line;
+            index.entries.push(Entry {
+                offset,
+                tag: digest.tag(),
+            });
+        })?;
     Ok((replay, end, dropped_bytes, index))
 }
 

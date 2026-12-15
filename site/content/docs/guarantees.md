@@ -13,6 +13,8 @@ Every guarantee below has a test that fails without it. The tests are in the
 
 | Guarantee | How | Proof |
 |---|---|---|
+| A publisher refuses a conflicting prefix across restarts | Exclusive ownership and a verified latest checkpoint outside journal storage | Competing owner, failed replacement, corrupt state and restored journal tests |
+| [Selective proofs](@/docs/transparency.md) bind a line to a signed prefix | RFC 9162 paths and pinned Ed25519 keys | Independent vectors, malformed paths, witness quorum failures, offline CLI and Raft restart tests |
 | A change before the last record is found and named | `prev` is the SHA-256 of the previous line; every open and read checks every link | property tests flip, insert and delete bytes at random |
 | A cut or rewritten tail is found | `check` against a published head: *truncated* or *forked* | head tests on every backend |
 | Keyed audits require a signature and exclude an unsigned suffix | Ed25519 on every append; trusting readers stop at the last trusted signature | a forged, well-chained outcome at the tail, on files and object stores; signed vectors |
@@ -42,31 +44,18 @@ Every guarantee below has a test that fails without it. The tests are in the
 
 ## What factlog does not protect
 
-- **A chain is not a signature, and a signature is not a trusted key.** Without signing,
-  anyone who can write the storage can append records or rewrite the whole chain; without
-  trusted keys, they can sign their rewrite with a key of their own. Trust keys (or check
-  `signers()`), and publish heads.
-- **Cuts from the end** show only against a published head: a trusting reader just ends
-  at an earlier signature.
-- **The signing key** writes records every reader trusts. Keep it out of the journal's
-  storage.
-- **Erasure** removes factlog's copy. Backups, filesystem snapshots, versioned buckets and
-  folded state are yours.
-- **Raft transport:** factlog does not authenticate peers. Use mutual TLS or a mesh.
-- **Object stores:** factlog refuses stores that ignore conditional create, but cannot
-  detect one that honours it only sometimes. Run the drill against your store.
-
-## Engineering
-
-- `#![forbid(unsafe_code)]`; no panic on input; Clippy pedantic with `-D warnings`.
-- `cargo deny` on every build: advisories, licences, sources.
-- Tests run in CI on Linux, macOS and Windows; the MSRV, Rust 1.89, is tested too.
+- **Writer identity.** Pin public keys independently. Anyone with storage access
+  can recompute an unsigned chain or sign a replacement with their own key.
+- **Rollback.** Protect the last published head or checkpoint outside the journal.
+  Restoring both copies can hide a missing suffix.
+- **Conflicting views.** A signing key can sign two histories. Require
+  [independent witnesses](@/docs/transparency.md#how-do-i-detect-conflicting-views)
+  when readers need protection against that risk.
+- **Erasure.** Account for backups, filesystem snapshots, versioned buckets and folded state.
+- **Raft transport.** Authenticate peers and encrypt messages.
+- **Object stores.** Verify that the store consistently enforces conditional writes.
 
 ## Reporting a vulnerability
 
-Report privately through
-[GitHub private vulnerability reporting](https://github.com/hupe1980/factlog/security/advisories/new);
-please do not open a public issue. Anything that lets a changed, cut or reordered journal
-verify, makes two readers see different records in the same bytes, lets two writers both
-append, loses an acknowledged record, lets a message signature pass for a journal
-signature, or keeps erased spool bytes readable is a vulnerability.
+Report suspected flaws through [GitHub private vulnerability reporting](https://github.com/hupe1980/factlog/security/advisories/new).
+See the [security policy](https://github.com/hupe1980/factlog/security/policy) for scope and supported versions.

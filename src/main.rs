@@ -12,6 +12,9 @@ use std::{
 
 use factlog::{Error, Head, Reason, SigningKey, Verified, Verifier};
 
+#[cfg(feature = "transparency")]
+mod proofs;
+
 const USAGE: &str = "\
 usage: factlog verify <JOURNAL> [--strict] [--json] [OPTIONS]
        factlog head <JOURNAL> [--strict] [OPTIONS]
@@ -50,7 +53,18 @@ fn dispatch(out: &mut impl Write) -> io::Result<ExitCode> {
     let command = arguments.next();
     let rest: Vec<_> = arguments.collect();
     match command.as_deref().and_then(OsStr::to_str) {
-        Some("-h" | "--help") if rest.is_empty() => writeln!(out, "{USAGE}")?,
+        Some("-h" | "--help") if rest.is_empty() => {
+            writeln!(out, "{USAGE}")?;
+            #[cfg(feature = "transparency")]
+            writeln!(out, "{}", proofs::HELP)?;
+        }
+        #[cfg(feature = "transparency")]
+        Some(
+            cmd @ ("checkpoint" | "prove" | "verify-inclusion" | "verify-consistency"
+            | "verify-checkpoint" | "verify-proof"),
+        ) => {
+            return proofs::run(cmd, &rest, out);
+        }
         Some("-V" | "--version") if rest.is_empty() => {
             writeln!(out, "factlog {}", env!("CARGO_PKG_VERSION"))?;
         }
@@ -58,25 +72,10 @@ fn dispatch(out: &mut impl Write) -> io::Result<ExitCode> {
             Ok(key) => writeln!(out, "{}", key.to_hex())?,
             Err(e) => return Ok(fail(&e)),
         },
-        Some("pubkey") if rest.is_empty() => {
-            let mut text = String::new();
-            match io::stdin()
-                .take(67)
-                .read_to_string(&mut text)
-                .map_err(Error::from)
-                .and_then(|size| {
-                    if size > 66 {
-                        return Err(Error::Parse("signing key"));
-                    }
-                    text.strip_suffix("\r\n")
-                        .or_else(|| text.strip_suffix('\n'))
-                        .unwrap_or(&text)
-                        .parse::<SigningKey>()
-                }) {
-                Ok(key) => writeln!(out, "{}", key.public_key())?,
-                Err(e) => return Ok(fail(&e)),
-            }
-        }
+        Some("pubkey") if rest.is_empty() => match read_key() {
+            Ok(key) => writeln!(out, "{}", key.public_key())?,
+            Err(e) => return Ok(fail(&e)),
+        },
         Some(cmd @ ("verify" | "head" | "owed")) => {
             let show = match cmd {
                 "head" => Show::Head,
@@ -338,4 +337,15 @@ fn escape(text: &str) -> String {
             }
         })
         .collect()
+}
+
+fn read_key() -> Result<SigningKey, Error> {
+    let mut text = String::new();
+    if io::stdin().take(67).read_to_string(&mut text)? > 66 {
+        return Err(Error::Parse("signing key"));
+    }
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(&text)
+        .parse()
 }

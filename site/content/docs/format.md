@@ -1,6 +1,6 @@
 +++
 title = "Record format, version 1"
-description = "The byte-exact specification of a factlog journal: records, the SHA-256 chain, heads, owed deliveries, signatures, object-store segments and chunks, with test vectors."
+description = "Check canonical JSON Lines, SHA-256 links, signatures and object-store segments against the factlog test vectors."
 weight = 100
 [extra]
 nav = "Record format"

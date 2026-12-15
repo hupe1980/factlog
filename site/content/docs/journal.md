@@ -1,7 +1,9 @@
 +++
-title = "The journal"
-description = "Open, append, batch and read a factlog journal; open a copy from its bytes; fold it with snapshots; what crash safety means; limits and measured throughput."
+title = "Read and write a file journal"
+description = "Append batches, replay records, restore snapshots and verify a journal from a file or a copy in memory."
 weight = 30
+[extra]
+nav = "The journal"
 +++
 
 ## Open

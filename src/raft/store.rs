@@ -60,6 +60,7 @@ fn write_json(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> 
 #[derive(Clone)]
 pub(crate) struct LogStore {
     inner: Arc<Mutex<LogInner>>,
+    pub(super) worker: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 pub(super) fn ownership(dir: &Path) -> Result<Arc<File>, Error> {
@@ -150,6 +151,7 @@ impl LogStore {
             file.sync_data()?;
         }
         Ok(LogStore {
+            worker: None,
             inner: Arc::new(Mutex::new(LogInner {
                 _owner: owner,
                 dir: dir.to_path_buf(),
@@ -345,6 +347,7 @@ impl SnapshotRecord {
 pub(crate) struct StateMachine {
     inner: Arc<Mutex<SmInner>>,
     tip: Arc<tokio::sync::watch::Sender<Tip>>,
+    pub(super) worker: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 /// What a follower of the journal waits on: the head, and whether the node stopped.
@@ -543,6 +546,7 @@ impl StateMachine {
             closed: false,
         };
         Ok(StateMachine {
+            worker: None,
             tip: Arc::new(tokio::sync::watch::Sender::new(tip)),
             inner: Arc::new(Mutex::new(SmInner {
                 owner,

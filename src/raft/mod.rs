@@ -263,6 +263,7 @@ pub struct RaftJournal {
     dir: PathBuf,
     raft: Raft<TypeConfig, StateMachine>,
     state: StateMachine,
+    workers: tokio::sync::watch::Sender<()>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     lease: Duration,
     append_timeout: Duration,
@@ -344,7 +345,8 @@ impl RaftJournal {
         let journal_dir = dir.join("journal");
         // Both stores may repair files on open. Acquire the file writer's lock first.
         let owner = store::ownership(&journal_dir)?;
-        let log = LogStore::open(&raft_dir, Arc::clone(&owner)).map_err(Error::io(&raft_dir))?;
+        let mut log =
+            LogStore::open(&raft_dir, Arc::clone(&owner)).map_err(Error::io(&raft_dir))?;
         let bounds = log.bounds().map_err(Error::io(&raft_dir))?;
         let state = StateMachine::open(
             &journal_dir,
@@ -363,7 +365,13 @@ impl RaftJournal {
             })
         };
         let network = Network { transport };
-        let raft = Raft::new(id, Arc::new(config), network, log, state.clone())
+        // The core can join before detached storage workers drop their handles.
+        // Track only the copies handed to openraft. Local readers can outlive shutdown.
+        let (workers, token) = tokio::sync::watch::channel(());
+        let mut applied = state.clone();
+        applied.worker = Some(token.clone());
+        log.worker = Some(token);
+        let raft = Raft::new(id, Arc::new(config), network, log, applied)
             .await
             .map_err(raft_error)?;
         let node = Arc::new(RaftJournal {
@@ -371,6 +379,7 @@ impl RaftJournal {
             ask,
             dir: dir.to_path_buf(),
             raft,
+            workers,
             state,
             clock: options.clock,
             // openraft's leader lease: followers refuse to vote for a rival until it ends.
@@ -738,6 +747,16 @@ impl RaftJournal {
         self.state.with_journal(crate::Journal::owed)
     }
 
+    #[cfg(feature = "transparency")]
+    pub(crate) fn applied_tree<T>(
+        &self,
+        f: impl FnOnce(&crate::transparency::Tree) -> crate::transparency::Result<T>,
+    ) -> crate::transparency::Result<T> {
+        self.state
+            .with_journal(|journal| f(journal.tree()))
+            .map_err(crate::transparency::Error::Journal)?
+    }
+
     /// This node's head: what it has applied.
     #[must_use]
     pub fn head(&self) -> Head {
@@ -980,14 +999,17 @@ impl RaftJournal {
         wire::encode(&response)
     }
 
-    /// Stops this node. Its directory keeps everything it needs to rejoin.
+    /// Stop the core and wait for its storage workers to release their handles.
+    /// Drop all node handles and paused readers before reopening the directory.
     ///
     /// # Errors
     ///
     /// [`Error::Raft`] when the Raft core task did not stop cleanly.
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.state.close();
-        self.raft.try_shutdown().await.map_err(raft_error)
+        self.raft.try_shutdown().await.map_err(raft_error)?;
+        self.workers.closed().await;
+        Ok(())
     }
 }
 

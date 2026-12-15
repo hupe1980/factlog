@@ -1,0 +1,116 @@
+//! Serialize checkpoint publication independently of the journal being audited.
+
+use std::{
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use super::{Checkpoint, Error, MAX_NOTE_BYTES, Result, Tree};
+use crate::{Digest, SigningKey, fsutil};
+
+const LATEST: &str = "latest.note";
+
+/// A single writer for a protected directory containing the last signed checkpoint.
+///
+/// Use one directory per origin and keep it outside journal backups. Never reset
+/// state on error. Local locking cannot protect a rolled-back directory or two
+/// independent copies of a signing key. Keep the directory stable while open.
+pub struct Publisher {
+    dir: PathBuf,
+    key: SigningKey,
+    latest: Checkpoint,
+    failed: bool,
+    _lock: Arc<File>,
+}
+
+impl Publisher {
+    /// Initialize a new directory with a signed empty checkpoint.
+    /// The parent must exist. Use [`Self::open`] for every restart.
+    ///
+    /// # Errors
+    /// Rejects existing directories, invalid origins and storage failures.
+    pub fn create(dir: impl AsRef<Path>, origin: &str, key: SigningKey) -> Result<Self> {
+        let dir = std::path::absolute(dir)?;
+        let latest = Checkpoint::sign(origin, 0, Digest::of(&[]), &key)?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&dir)?;
+        let lock = crate::journal::lock(&dir)?;
+        fsutil::write_atomic(&dir, LATEST, &[latest.as_str().as_bytes()])?;
+        let parent = dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fsutil::sync_dir(parent)?;
+        Ok(Self {
+            dir,
+            key,
+            latest,
+            failed: false,
+            _lock: lock,
+        })
+    }
+
+    /// Acquire exclusive ownership and verify the saved checkpoint.
+    ///
+    /// # Errors
+    /// Fails for missing, corrupt or busy state, or an unexpected key or origin.
+    pub fn open(dir: impl AsRef<Path>, origin: &str, key: SigningKey) -> Result<Self> {
+        let dir = fs::canonicalize(dir)?;
+        let path = dir.join(LATEST);
+        // An accidental open of an unrelated directory must not create a LOCK there.
+        if !fs::symlink_metadata(&path)?.is_file() {
+            return Err(Error::Invalid("expected a regular latest.note file"));
+        }
+        let lock = crate::journal::lock(&dir)?;
+        let mut note = String::new();
+        File::open(path)?
+            .take(MAX_NOTE_BYTES as u64 + 1)
+            .read_to_string(&mut note)?;
+        let latest = Checkpoint::verify(&note, origin, key.public_key())?;
+        // A previous replacement may have succeeded before a directory sync failed.
+        fsutil::sync_dir(&dir)?;
+        Ok(Self {
+            dir,
+            key,
+            latest,
+            failed: false,
+            _lock: lock,
+        })
+    }
+
+    /// Last successfully published checkpoint on this handle.
+    #[must_use]
+    pub fn latest(&self) -> &Checkpoint {
+        &self.latest
+    }
+
+    // Only the two prefix lookups require access to the applied state.
+    pub(super) fn candidate(&self, tree: &Tree) -> Result<(u64, Digest)> {
+        if self.failed {
+            return Err(Error::PublicationUncertain);
+        }
+        if tree.root(self.latest.size())? != self.latest.root() {
+            return Err(Error::Invalid(
+                "journal does not extend the published checkpoint",
+            ));
+        }
+        Ok((tree.size(), tree.root(tree.size())?))
+    }
+
+    pub(super) fn publish(&mut self, (size, root): (u64, Digest)) -> Result<Checkpoint> {
+        if size == self.latest.size() {
+            return Ok(self.latest.clone());
+        }
+        let next = Checkpoint::sign(self.latest.origin(), size, root, &self.key)?;
+        // An error after rename leaves the outcome uncertain. Require a fresh open.
+        self.failed = true;
+        fsutil::write_atomic(&self.dir, LATEST, &[next.as_str().as_bytes()])?;
+        self.latest = next.clone();
+        self.failed = false;
+        Ok(next)
+    }
+}

@@ -220,6 +220,32 @@ pub struct Record {
 }
 
 impl Record {
+    /// Export one canonical record including its newline for an inclusion proof.
+    /// Preserves the original JSON spelling, including whitespace within the value.
+    ///
+    /// # Errors
+    /// Fails if the exported bytes disagree with the original line digest.
+    #[cfg(feature = "transparency")]
+    pub fn into_line(self) -> Result<Vec<u8>, Error> {
+        let fact = Fact {
+            kind: self.kind,
+            body: self.body,
+            json: self.json,
+            owes: self.owes,
+            settles: None,
+        };
+        let mut line = Vec::new();
+        let time = time::format(self.time).ok_or(Error::Clock)?;
+        encode(&mut line, self.seq, self.term, &time, &self.prev, &fact);
+        if Digest::of(&line) != self.digest {
+            return Err(Error::Broken {
+                seq: self.seq,
+                reason: Reason::Changed,
+            });
+        }
+        Ok(line)
+    }
+
     /// The destinations this record owes (see [`Fact::owe`]).
     #[must_use]
     pub fn owes(&self) -> &[String] {

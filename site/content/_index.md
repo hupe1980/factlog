@@ -1,6 +1,6 @@
 +++
 title = "factlog · Tamper-evident audit log for Rust"
-description = "Append decisions to a SHA-256 hash chain, verify signed JSON Lines and track pending deliveries with factlog. Use local files, object storage or Raft."
+description = "Embed a tamper-evident audit log in Rust. Verify a SHA-256 chain or prove one record offline with a signed Merkle checkpoint. Use files, object storage or Raft."
 +++
 
 ```rust

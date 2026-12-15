@@ -277,7 +277,7 @@ pub(crate) fn signature_body(key: &SigningKey, head: &Head) -> String {
 pub(crate) fn scan<R: Read>(
     reader: R,
     trust: Trust,
-    mut each: impl FnMut(u64, &Parsed, &Digest),
+    mut each: impl FnMut(u64, &Parsed, &Digest, &[u8]),
 ) -> Result<(Replay, u64, u64), Error> {
     let mut lines = LineReader::new(reader);
     let mut replay = Replay::new(trust);
@@ -286,7 +286,7 @@ pub(crate) fn scan<R: Read>(
         match lines.next_line()? {
             Line::Complete(line) => {
                 let (parsed, digest) = replay.accept(line)?;
-                each(start, &parsed, &digest);
+                each(start, &parsed, &digest, line);
             }
             Line::TooLong => {
                 return Err(Error::Broken {
@@ -405,7 +405,7 @@ impl Verifier {
         let mut at = None;
         let wanted = self.head.map(|h| h.seq);
         let (mut replay, _, dropped_bytes) =
-            scan(reader, Trust(self.trust.clone()), |_, parsed, digest| {
+            scan(reader, Trust(self.trust.clone()), |_, parsed, digest, _| {
                 if Some(parsed.seq) == wanted {
                     at = Some(*digest);
                 }

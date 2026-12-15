@@ -1,17 +1,18 @@
 +++
-title = "Object store"
-description = "Keep a factlog journal in S3, GCS, Azure or any object_store store, with failover decided by create-only conditional writes, safe takeover, and fast opens through merged chunks."
+title = "Object storage and writer failover"
+description = "Use conditional writes for single-writer failover on object storage. Merge journal segments to reduce reads during takeover."
 weight = 70
+[extra]
+nav = "Object store"
 +++
 
 ## When to use it
 
-A central service whose instances can wait 10–100 ms per write, and that must keep going
-when the writing instance dies. The store's **conditional write** decides who may write:
-no lease, no clock, no heartbeat, no replication protocol.
+Choose object storage when another instance should take over after a writer
+fails. Each append requires a conditional write to the store.
 
 ```sh
-cargo add factlog@0.5 --features object-store
+cargo add factlog@0.6 --features object-store
 cargo add object_store@0.14 --features aws   # or gcp, azure, fs
 ```
 

@@ -1,0 +1,212 @@
+//! Selective disclosure over canonical journal lines using [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162#section-2).
+//!
+//! Authenticate a checkpoint with an independently obtained origin and key before
+//! verifying a record. Retain checkpoints to detect inconsistent growth.
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use factlog::{Fact, Journal, SigningKey, transparency::{Checkpoint, Publisher}};
+//! let dir = tempfile::tempdir()?;
+//! let mut journal = Journal::create(dir.path().join("journal"))?;
+//! journal.append(Fact::new("opened", vec![]))?;
+//! let key = SigningKey::generate()?;
+//! let mut publisher = Publisher::create(dir.path().join("state"), "log.example", key.clone())?;
+//! let note = journal.checkpoint(&mut publisher)?;
+//! let proof = journal.tree().tlog_proof(1, &note)?;
+//! let line = journal.record(1)?.into_line()?;
+//! let trusted = Checkpoint::verify(note.as_str(), "log.example", key.public_key())?;
+//! trusted.verify_proof(1, &line, &proof)?;
+//! # Ok(()) }
+//! ```
+
+mod note;
+mod proof;
+mod publisher;
+mod tree;
+
+use crate::Journal;
+pub use note::{Checkpoint, MAX_NOTE_BYTES};
+pub use proof::{MAX_PROOF_BYTES, proof_note};
+pub use publisher::Publisher;
+pub use tree::{ConsistencyProof, InclusionProof, Tree};
+
+/// A malformed proof, invalid checkpoint or unavailable journal.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// Input or trust policy failed validation.
+    Invalid(&'static str),
+    /// Reopen the publisher after an uncertain storage outcome.
+    PublicationUncertain,
+    /// Journal or publisher storage failed.
+    Journal(crate::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PublicationUncertain => {
+                f.write_str("checkpoint write failed, reopen the publisher")
+            }
+            Self::Invalid(reason) => f.write_str(reason),
+            Self::Journal(error) => error.fmt(f),
+        }
+    }
+}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Journal(err) => Some(err),
+            Self::Invalid(_) | Self::PublicationUncertain => None,
+        }
+    }
+}
+impl From<crate::Error> for Error {
+    fn from(error: crate::Error) -> Self {
+        Self::Journal(error)
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(error: std::io::Error) -> Self {
+        Self::Journal(error.into())
+    }
+}
+
+/// Outcome of a transparency operation.
+pub type Result<T> = std::result::Result<T, Error>;
+
+impl Tree {
+    pub(crate) fn append_batch(&mut self, bytes: &[u8]) {
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'\n', bytes) {
+            self.append(&bytes[start..=end]);
+            start = end + 1;
+        }
+        debug_assert_eq!(start, bytes.len());
+    }
+}
+
+impl Checkpoint {
+    /// Restore a proof index exported by [`Tree::write_index`]. Reads at most
+    /// one byte past the authenticated length and checks the root before use.
+    /// Memory use is proportional to the checkpoint size.
+    ///
+    /// # Errors
+    /// Rejects unreadable, incomplete, extended or inconsistent indexes.
+    pub fn read_index(&self, reader: impl std::io::Read) -> std::io::Result<Tree> {
+        use std::io::ErrorKind;
+        let invalid =
+            || std::io::Error::new(ErrorKind::InvalidData, "index does not match checkpoint");
+        let length = self.size().checked_mul(32).ok_or_else(invalid)?;
+        let tree = Tree::read_index(reader.take(length + 1))?;
+        if tree.size() != self.size() || tree.root(self.size()).ok() != Some(self.root()) {
+            return Err(invalid());
+        }
+        Ok(tree)
+    }
+
+    /// Verify the exact version 1 line including LF and its one-based position.
+    /// This does not verify surrounding chain links or delivery state.
+    ///
+    /// # Errors
+    /// Rejects malformed records, wrong positions and mismatched proofs.
+    pub fn verify_record(&self, seq: u64, line: &[u8], proof: &InclusionProof) -> Result<()> {
+        let body = line
+            .strip_suffix(b"\n")
+            .ok_or(Error::Invalid("missing record newline"))?;
+        if line.len() > crate::MAX_LINE_BYTES
+            || body.contains(&b'\n')
+            || !crate::record::parse(body).is_ok_and(|record| record.seq == seq)
+        {
+            return Err(Error::Invalid("invalid record or sequence"));
+        }
+        proof.verify(line, seq, self.size(), self.root())
+    }
+
+    /// Check that this authenticated checkpoint extends an earlier one.
+    ///
+    /// # Errors
+    /// Rejects different origins, forks and invalid paths.
+    pub fn verify_extension(&self, old: &Self, proof: &ConsistencyProof) -> Result<()> {
+        if old.origin() != self.origin() {
+            return Err(Error::Invalid("different checkpoint origins"));
+        }
+        proof.verify(old.size(), self.size(), old.root(), self.root())
+    }
+}
+
+macro_rules! journal_tree {
+    ($journal:ty) => {
+        impl $journal {
+            /// The tree of all accepted lines, including signatures and outcomes.
+            #[must_use]
+            pub fn tree(&self) -> &Tree {
+                &self.tree
+            }
+
+            /// Prove membership at a historical size.
+            ///
+            /// # Errors
+            /// Rejects positions outside the accepted prefix.
+            pub fn inclusion_proof(&self, seq: u64, size: u64) -> Result<InclusionProof> {
+                self.tree.inclusion_proof(seq, size)
+            }
+
+            /// Prove growth between two accepted sizes.
+            ///
+            /// # Errors
+            /// Rejects decreasing or unavailable sizes.
+            pub fn consistency_proof(&self, old: u64, new: u64) -> Result<ConsistencyProof> {
+                self.tree.consistency_proof(old, new)
+            }
+
+            /// Persist a signed checkpoint of the accepted head before returning it.
+            ///
+            /// # Errors
+            /// Refuses a rollback, divergent prefix or failed publication.
+            pub fn checkpoint(&self, publisher: &mut Publisher) -> Result<Checkpoint> {
+                let candidate = publisher.candidate(&self.tree)?;
+                publisher.publish(candidate)
+            }
+        }
+    };
+}
+journal_tree!(Journal);
+#[cfg(feature = "object-store")]
+journal_tree!(crate::object::ObjectJournal);
+
+#[cfg(feature = "raft")]
+impl crate::raft::RaftJournal {
+    /// Sign this node's committed, applied prefix. A follower can lag the leader.
+    ///
+    /// # Errors
+    /// Refuses unavailable state, rollback, divergence or failed publication.
+    pub fn checkpoint(&self, publisher: &mut Publisher) -> Result<Checkpoint> {
+        let candidate = self.applied_tree(|tree| publisher.candidate(tree))?;
+        publisher.publish(candidate)
+    }
+
+    /// Produce a detached proof at an authenticated, locally applied checkpoint.
+    ///
+    /// # Errors
+    /// Rejects unavailable state, incompatible roots and invalid positions.
+    pub fn tlog_proof(&self, seq: u64, checkpoint: &Checkpoint) -> Result<String> {
+        self.applied_tree(|tree| tree.tlog_proof(seq, checkpoint))
+    }
+
+    /// Prove membership in an applied prefix.
+    ///
+    /// # Errors
+    /// Rejects unavailable state and out-of-range positions.
+    pub fn inclusion_proof(&self, seq: u64, size: u64) -> Result<InclusionProof> {
+        self.applied_tree(|tree| tree.inclusion_proof(seq, size))
+    }
+
+    /// Prove growth between two applied prefixes.
+    ///
+    /// # Errors
+    /// Rejects unavailable state and invalid sizes.
+    pub fn consistency_proof(&self, old: u64, new: u64) -> Result<ConsistencyProof> {
+        self.applied_tree(|tree| tree.consistency_proof(old, new))
+    }
+}

@@ -243,6 +243,39 @@ async fn a_restarted_node_neither_loses_nor_doubles_records() {
         assert!(all_equal(&journals), "snapshot_every {snapshot_every}");
         let journal = Journal::open_read_only(group.node(follower).journal_dir()).unwrap();
         assert_eq!(journal.len(), 10, "snapshot_every {snapshot_every}");
+        #[cfg(feature = "transparency")]
+        {
+            let key = SigningKey::from_bytes(&[11; 32]);
+            let mut publisher = factlog::transparency::Publisher::create(
+                group.dir.path().join("publisher"),
+                "log.example",
+                key.clone(),
+            )
+            .unwrap();
+            let current = group.node(leader).checkpoint(&mut publisher).unwrap();
+            let mut independent = factlog::transparency::Publisher::create(
+                group.dir.path().join("replica"),
+                "log.example",
+                key,
+            )
+            .unwrap();
+            let recovered = group.node(follower).checkpoint(&mut independent).unwrap();
+            assert_eq!(current.as_str(), recovered.as_str());
+            assert_eq!(recovered.size(), 10);
+            let proof = group.node(follower).inclusion_proof(1, 10).unwrap();
+            let line = journals[0]
+                .split_inclusive(|&byte| byte == b'\n')
+                .next()
+                .unwrap();
+            current.verify_record(1, line, &proof).unwrap();
+            let detached = group.node(follower).tlog_proof(1, &current).unwrap();
+            current.verify_proof(1, line, &detached).unwrap();
+            let growth = group.node(leader).consistency_proof(3, 10).unwrap();
+            growth
+                .verify(3, 10, journal.tree().root(3).unwrap(), current.root())
+                .unwrap();
+            assert!(group.node(follower).inclusion_proof(1, 11).is_err());
+        }
     }
 }
 
@@ -342,6 +375,19 @@ async fn without_a_quorum_nothing_is_acknowledged_and_a_new_leader_settles() {
         "failed fast: {:?}",
         started.elapsed()
     );
+
+    #[cfg(feature = "transparency")]
+    {
+        let mut publisher = factlog::transparency::Publisher::create(
+            group.dir.path().join("publisher"),
+            "log.example",
+            SigningKey::from_bytes(&[5; 32]),
+        )
+        .unwrap();
+        let checkpoint = old.checkpoint(&mut publisher).unwrap();
+        assert_eq!(checkpoint.size(), 1);
+        assert!(old.inclusion_proof(2, 2).is_err());
+    }
 
     // The others elect a new leader that owes the same delivery and settles it.
     let new = loop {

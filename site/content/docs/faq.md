@@ -1,5 +1,5 @@
 +++
-title = "FAQ"
+title = "Rust audit log FAQ"
 description = "When to use factlog, how to verify backups, what signatures prove and how to combine a Rust audit log with a database or message broker."
 weight = 120
 +++
@@ -16,6 +16,11 @@ A broken link exposes a changed record. Someone with write access could
 recompute the links or remove a suffix. Keep a head outside the writer and
 [verify it](@/docs/cli.md) to detect changes through that record. Use
 [signatures](@/docs/signing.md) to authenticate the writer.
+
+## Can I prove one record without sharing the others?
+
+Yes. Use [transparency proofs](@/docs/transparency.md) and a signed checkpoint.
+The disclosed line still contains its full body and metadata.
 
 ## Can I verify a backup while the live journal grows?
 
@@ -47,8 +52,8 @@ Account for backups and other copies separately.
 ## Why JSON Lines and a hash chain?
 
 Standard tools can inspect each record and hash its exact stored bytes.
-Full verification reads the history in order. A Merkle tree may suit workloads
-that need compact inclusion proofs for individual records.
+Full verification reads the history in order. Enable `transparency` for compact
+Merkle inclusion proofs over those same lines.
 
 ## Which versions are supported?
 

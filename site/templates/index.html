@@ -10,9 +10,11 @@
   "url": "{{ config.base_url | safe }}/",
   "codeRepository": {{ config.extra.repo | json_encode | safe }},
   "programmingLanguage": "Rust",
+  "version": {{ config.extra.version | json_encode | safe }},
+  "sameAs": {{ config.extra.crate | json_encode | safe }},
   "runtimePlatform": "Rust {{ config.extra.msrv }}+",
   "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
-  "keywords": "event sourcing, audit log, tamper-evident, hash chain, transactional outbox, Raft, S3, Rust"
+  "keywords": "Rust audit log, SHA-256 hash chain, Ed25519, Merkle inclusion proofs, transactional outbox, Raft"
 }
 </script>
 {% endblock head %}
@@ -21,8 +23,7 @@
   <div class="hero-text">
     <p class="eyebrow">Rust library · MIT or Apache-2.0</p>
     <h1>A tamper-evident <em>audit log</em> for Rust</h1>
-    <p class="lead">Record decisions as JSON Lines. Verify the SHA-256 chain, replay history
-      and track pending deliveries in the same journal.</p>
+    <p class="lead">Record decisions as JSON Lines. Verify the full SHA-256 chain or prove one record offline without sharing the rest of the journal.</p>
     <p class="actions">
       <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
       <a class="button" href="{{ get_url(path='@/docs/how-it-works.md') }}">How it works</a>
@@ -63,6 +64,7 @@
     <a class="card" href="{{ get_url(path='@/docs/deliveries.md') }}"><h3>Transactional outbox</h3><p>Store facts and delivery obligations together. Use stable IDs to deduplicate retries.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/signing.md') }}"><h3>Signed</h3><p>Sign each append with Ed25519. Verify the signed history against trusted public keys.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/object-store.md') }}"><h3>Failover on S3</h3><p>Create-only segments decide the one writer. A takeover deposes the old one.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/transparency.md') }}"><h3>Merkle proofs</h3><p>Verify a single record or check append-only growth against signed checkpoints.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/raft.md') }}"><h3>Raft group</h3><p>Replicate the journal across voters with automatic leader election.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/personal-data.md') }}"><h3>Personal data</h3><p>Personal data lives in a spool; the chain keeps a salted reference and stays verifiable.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#snapshots"><h3>Snapshots</h3><p>Rebuild state from a saved snapshot and replay only later records.</p></a>
@@ -84,19 +86,19 @@
     <figcaption>Each link checks the preceding line. An independently saved head also detects a missing tail.</figcaption>
   </figure>
   <ol class="steps">
-    <li><strong>Append</strong> what you decided: a kind, a body, the deliveries it owes.</li>
-    <li><strong>Fold</strong> the records back into state on start, from the newest snapshot.</li>
-    <li><strong>Verify</strong> anywhere: the CLI, a shell pipeline, or another implementation of the format.</li>
+    <li><strong>Append</strong> a decision and its pending deliveries in one write.</li>
+    <li><strong>Replay</strong> records after the latest snapshot to rebuild state.</li>
+    <li><strong>Verify</strong> the journal with the CLI or check one record offline.</li>
   </ol>
 </section>
 
 <section class="section" aria-labelledby="backends">
-  <h2 id="backends">Pick where it lives</h2>
+  <h2 id="backends">Which storage backend should I use?</h2>
   <div class="table-wrap">
   <table>
     <thead><tr><th scope="col"></th><th scope="col">File</th><th scope="col">Object store</th><th scope="col">Raft group</th></tr></thead>
     <tbody>
-      <tr><th scope="row">For</th><td>one instance, development, edge</td><td>central services that can wait 10–100 ms per write</td><td>services that need automatic failover</td></tr>
+      <tr><th scope="row">For</th><td>one instance, development, edge</td><td>shared storage with conditional writes</td><td>services that need automatic failover</td></tr>
       <tr><th scope="row">One writer by</th><td>an OS file lock</td><td>create-only writes (<code>If-None-Match</code>)</td><td>Raft election</td></tr>
       <tr><th scope="row">Takeover</th><td>restart</td><td>open on another instance</td><td>automatic after election</td></tr>
       <tr><th scope="row">Feature</th><td>default</td><td><code>object-store</code></td><td><code>raft</code></td></tr>
@@ -110,8 +112,8 @@
   <p class="section-lead">The test suite checks recovery, failover and independent verification.</p>
   <ul class="stats">
     <li><strong>10 000</strong><span>seeded runs of crashes, lost and ambiguous writes, takeovers</span></li>
-    <li><strong>~0.6 s</strong><span>Raft takeover in a local leader isolation drill</span></li>
-    <li><strong>600+ MB/s</strong><span>open and verify on a laptop SSD</span></li>
+    <li><strong>20 hashes</strong><span>maximum inclusion path at one million records</span></li>
+    <li><strong>3 voters</strong><span>Raft failover with one voter offline</span></li>
     <li><strong>0</strong><span>lines of unsafe Rust in factlog</span></li>
   </ul>
   <p><a href="{{ get_url(path='@/docs/guarantees.md') }}">See every guarantee and its test →</a></p>
