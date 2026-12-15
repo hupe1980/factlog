@@ -14,7 +14,7 @@ Every guarantee below has a test that fails without it. The tests are in the
 | Guarantee | How | Proof |
 |---|---|---|
 | A publisher refuses a conflicting prefix across restarts | Exclusive ownership and a verified latest checkpoint outside journal storage | Competing owner, failed replacement, corrupt state and restored journal tests |
-| [Selective proofs](@/docs/transparency.md) bind a line to a signed prefix | RFC 9162 paths and pinned Ed25519 keys | Independent vectors, malformed paths, witness quorum failures, offline CLI and Raft restart tests |
+| [Selective proofs](@/docs/transparency.md) bind exact leaf bytes to a signed prefix | RFC 9162 paths and pinned Ed25519 keys | Binary leaves, independent cosignatures, malformed paths, witness quorum failures, offline CLI and Raft restart tests |
 | A change before the last record is found and named | `prev` is the SHA-256 of the previous line; every open and read checks every link | property tests flip, insert and delete bytes at random |
 | A cut or rewritten tail is found | `check` against a published head: *truncated* or *forked* | head tests on every backend |
 | Keyed audits require a signature and exclude an unsigned suffix | Ed25519 on every append; trusting readers stop at the last trusted signature | a forged, well-chained outcome at the tail, on files and object stores; signed vectors |
@@ -40,7 +40,7 @@ Every guarantee below has a test that fails without it. The tests are in the
 | Raft guarded writes | Compare the expected sequence and digest during application | Two concurrent proposals, one winner and a stale batch rejected in full |
 | Raft quorum confirmation | A local ReadIndex fails on an isolated leader | A partition test also waits for leadership loss |
 | Raft leadership under the [lease assumptions](@/docs/raft.md#leadership-and-fencing) | `is_leader` uses openraft's leader lease, which followers honour before they vote | 20 partitions in a row, polled every millisecond |
-| No input panics; no line is read past 16 MiB | bounded reads; no `unsafe`; no `unwrap` on input | arbitrary-bytes property tests |
+| Journal readers limit record lines to 16 MiB | bounded reads; no `unsafe`; no `unwrap` on input | arbitrary-bytes property tests |
 
 ## What factlog does not protect
 

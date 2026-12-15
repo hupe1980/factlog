@@ -1,7 +1,7 @@
-//! Selective disclosure over canonical journal lines using [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162#section-2).
+//! Selective disclosure over journal records or arbitrary leaves using [RFC 9162](https://www.rfc-editor.org/rfc/rfc9162#section-2).
 //!
 //! Authenticate a checkpoint with an independently obtained origin and key before
-//! verifying a record. Retain checkpoints to detect inconsistent growth.
+//! verifying a record or leaf. Retain checkpoints to check growth.
 //!
 //! ```
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -18,6 +18,37 @@
 //! trusted.verify_proof(1, &line, &proof)?;
 //! # Ok(()) }
 //! ```
+//!
+//! # External logs
+//!
+//! Validate and persist each entry before publishing. Append the exact bytes
+//! once per leaf. The first leaf has sequence 1, encoded as index 0 on the wire.
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use factlog::{SigningKey, transparency::{Checkpoint, Publisher, Tree, proof_note}};
+//!
+//! let dir = tempfile::tempdir()?;
+//! let key = SigningKey::generate()?;
+//! let pinned = key.public_key();
+//! let mut publisher = Publisher::create(dir.path().join("state"), "log.example", key)?;
+//! let mut tree = Tree::default();
+//! let bytes = b"{\"event\":1}\n";
+//! tree.append(bytes);
+//! tree.append(b"\x00\xff");
+//! let head = publisher.checkpoint(&tree)?;
+//! let proof = tree.tlog_proof(1, &head)?;
+//!
+//! // The recipient gets the origin, key and expected position independently.
+//! let trusted = Checkpoint::verify(proof_note(&proof)?, "log.example", pinned)?;
+//! trusted.verify_leaf_proof(1, bytes, &proof)?;
+//! let path = tree.inclusion_proof(1, head.size())?;
+//! trusted.verify_leaf(1, bytes, &path)?;
+//! # Ok(()) }
+//! ```
+//!
+//! For a witness quorum, authenticate the cosigned note with
+//! [`Checkpoint::verify_witnessed`] before verifying inclusion.
 
 mod note;
 mod proof;
@@ -105,6 +136,16 @@ impl Checkpoint {
         Ok(tree)
     }
 
+    /// Verify exact leaf bytes at a one-based position in this checkpoint.
+    /// No framing or record validation is applied. Use [`Self::verify_record`]
+    /// to also check a journal record and its embedded sequence.
+    ///
+    /// # Errors
+    /// Rejects invalid positions, malformed paths and mismatched leaves.
+    pub fn verify_leaf(&self, seq: u64, bytes: &[u8], proof: &InclusionProof) -> Result<()> {
+        proof.verify(bytes, seq, self.size(), self.root())
+    }
+
     /// Verify the exact version 1 line including LF and its one-based position.
     /// This does not verify surrounding chain links or delivery state.
     ///
@@ -120,7 +161,7 @@ impl Checkpoint {
         {
             return Err(Error::Invalid("invalid record or sequence"));
         }
-        proof.verify(line, seq, self.size(), self.root())
+        self.verify_leaf(seq, line, proof)
     }
 
     /// Check that this authenticated checkpoint extends an earlier one.
@@ -165,8 +206,7 @@ macro_rules! journal_tree {
             /// # Errors
             /// Refuses a rollback, divergent prefix or failed publication.
             pub fn checkpoint(&self, publisher: &mut Publisher) -> Result<Checkpoint> {
-                let candidate = publisher.candidate(&self.tree)?;
-                publisher.publish(candidate)
+                publisher.checkpoint(&self.tree)
             }
         }
     };

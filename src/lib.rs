@@ -4,7 +4,7 @@
 //! to the previous line by its SHA-256 digest. Keep a head outside the journal to
 //! detect a rewritten or shortened history. Use [`Verifier::exact_head`] to check
 //! a stopped backup or [`Verifier::head`] to allow later appends.
-//! Enable `transparency` to prove one record offline with a signed Merkle root.
+//! Enable `transparency` to prove a journal record offline or sign a tree of arbitrary bytes.
 //!
 //! ```
 //! # fn main() -> Result<(), factlog::Error> {
@@ -30,9 +30,8 @@
 //! # What you get
 //!
 //! - **A chain anyone can check.** `prev` is the SHA-256 of the previous line's exact
-//!   bytes, so `sed -n 1p journal.jsonl | sha256sum` checks a link. [`verify`] and
-//!   [`Verifier`] read any stream, [`OpenOptions::open_bytes`] opens a copy; the `factlog`
-//!   CLI wraps them.
+//!   bytes, including LF. [`verify`] and [`Verifier`] read any stream.
+//!   [`OpenOptions::open_bytes`] opens a copy.
 //! - **A head for what a chain cannot prove.** Publish [`Journal::head`] outside the
 //!   writer; [`Journal::check`] then tells a cut or rewritten tail apart.
 //! - **Crash safety.** An append is durable when it returns; a file writer trims an
@@ -52,7 +51,7 @@
 //!
 //! | Feature | Adds |
 //! |---|---|
-//! | (default) | the file [`Journal`] and everything above |
+//! | (default) | the file [`Journal`], signing, snapshots, outbox and spool |
 //! | `object-store` | `object::ObjectJournal`: the journal in S3, GCS, Azure or any `object_store` store, with failover by conditional writes |
 //! | `transparency` | RFC 9162 proofs, signed checkpoints and witness verification |
 //! | `raft` | `raft::RaftJournal`: the journal replicated by a Raft group through openraft; you bring the transport |

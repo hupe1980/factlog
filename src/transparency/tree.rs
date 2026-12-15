@@ -1,4 +1,4 @@
-//! RFC 9162 §2.1 over canonical lines, including the final LF.
+//! RFC 9162 §2.1 over exact leaf bytes.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
@@ -37,10 +37,11 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// Append the exact bytes of one validated record, including its LF.
-    /// This low-level operation does not check the journal chain.
-    pub fn append(&mut self, line: &[u8]) {
-        self.push(leaf(line));
+    /// Append one leaf, hashing the exact bytes with the RFC 9162 leaf prefix.
+    /// Empty and binary leaves are valid. Include any delimiters yourself.
+    /// For journals, supply the validated record including its final LF.
+    pub fn append(&mut self, bytes: &[u8]) {
+        self.push(leaf(bytes));
     }
 
     fn push(&mut self, mut hash: Digest) {
@@ -64,7 +65,7 @@ impl Tree {
         }
     }
 
-    /// Number of records, including reserved records.
+    /// Number of leaves, including any reserved journal records.
     #[must_use]
     pub fn size(&self) -> u64 {
         self.levels.first().map_or(0, |leaves| leaves.len() as u64)
@@ -102,7 +103,7 @@ impl Tree {
 
     fn count(&self, size: u64) -> Result<usize> {
         if size > self.size() {
-            return Err(Error::Invalid("tree size beyond journal"));
+            return Err(Error::Invalid("size beyond tree"));
         }
         usize::try_from(size).map_err(|_| Error::Invalid("invalid tree size"))
     }
@@ -130,7 +131,7 @@ impl Tree {
         }
     }
 
-    /// Prove inclusion of the one-based record sequence at a historical size.
+    /// Prove inclusion of the one-based leaf position at a historical size.
     ///
     /// # Errors
     /// Requires `1 <= seq <= size <= self.size()`.
@@ -215,16 +216,16 @@ fn read_path<'de, D: serde::Deserializer<'de>, const MAX: usize>(
 pub struct InclusionProof(#[serde(deserialize_with = "read_path::<_, 64>")] pub(super) Vec<Digest>);
 
 impl InclusionProof {
-    /// Authenticate exact record bytes (including LF) at a one-based sequence.
+    /// Authenticate exact leaf bytes at a one-based position.
     /// The caller supplies the trusted size and root and validates record semantics.
     ///
     /// # Errors
     /// Rejects out-of-range sequences, incorrect path lengths and root mismatches.
-    pub fn verify(&self, line: &[u8], seq: u64, size: u64, root: Digest) -> Result<()> {
+    pub fn verify(&self, bytes: &[u8], seq: u64, size: u64, root: Digest) -> Result<()> {
         if seq == 0 || seq > size {
             return Err(Error::Invalid("sequence outside tree"));
         }
-        let (_, computed) = rebuild(leaf(line), seq - 1, size - 1, &self.0)?;
+        let (_, computed) = rebuild::<false>(leaf(bytes), seq - 1, size - 1, &self.0)?;
         if computed != root {
             return Err(Error::Invalid("inclusion root mismatch"));
         }
@@ -264,16 +265,18 @@ impl ConsistencyProof {
             (hash, tail)
         };
         let level = old.trailing_zeros();
-        if rebuild(initial, (old - 1) >> level, (new - 1) >> level, path)? != (old_root, new_root) {
+        if rebuild::<true>(initial, (old - 1) >> level, (new - 1) >> level, path)?
+            != (old_root, new_root)
+        {
             return Err(Error::Invalid("consistency root mismatch"));
         }
         Ok(())
     }
 }
 
-// Ascend one level at a time. Left siblings predate the append and contribute
-// to both roots. A rightmost unpaired node moves up without consuming a hash.
-fn rebuild(
+// Only consistency proofs need the older root. Left siblings contribute to both
+// roots. An unpaired rightmost node moves up without consuming a hash.
+fn rebuild<const CONSISTENCY: bool>(
     initial: Digest,
     mut index: u64,
     mut last: u64,
@@ -284,7 +287,9 @@ fn rebuild(
     while last > 0 {
         if index % 2 == 1 {
             let &left = siblings.next().ok_or(Error::Invalid("short proof"))?;
-            prefix = node(left, prefix);
+            if CONSISTENCY {
+                prefix = node(left, prefix);
+            }
             root = node(left, root);
         } else if index < last {
             let &right = siblings.next().ok_or(Error::Invalid("short proof"))?;

@@ -88,6 +88,21 @@ impl Publisher {
         &self.latest
     }
 
+    /// Sign and persist the current tree head. Repeating the same head returns
+    /// the saved checkpoint. Only hashes are needed to check the prior prefix.
+    ///
+    /// Validate and durably store external leaves before calling this method.
+    /// The publisher cannot check their contents or recover them after a crash.
+    /// Use a separate origin and publisher for each log.
+    ///
+    /// # Errors
+    /// Refuses shorter trees, divergent prefixes and failed publication.
+    /// Reopen the publisher after a storage failure.
+    pub fn checkpoint(&mut self, tree: &Tree) -> Result<Checkpoint> {
+        let candidate = self.candidate(tree)?;
+        self.publish(candidate)
+    }
+
     // Only the two prefix lookups require access to the applied state.
     pub(super) fn candidate(&self, tree: &Tree) -> Result<(u64, Digest)> {
         if self.failed {
@@ -95,7 +110,7 @@ impl Publisher {
         }
         if tree.root(self.latest.size())? != self.latest.root() {
             return Err(Error::Invalid(
-                "journal does not extend the published checkpoint",
+                "tree does not extend the published checkpoint",
             ));
         }
         Ok((tree.size(), tree.root(tree.size())?))

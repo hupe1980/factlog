@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1 (2026-12-15)
+
+- Sign an external Merkle tree with `Publisher::checkpoint`. The publisher
+  refuses rollbacks and conflicting prefixes across restarts.
+- Verify arbitrary bytes with `Checkpoint::verify_leaf` for inclusion paths
+  or `Checkpoint::verify_leaf_proof` for detached C2SP proofs.
+- Speed up inclusion verification by skipping unused prefix hashes.
+
 ## 0.6.0 (2026-12-15)
 
 - Add the optional `transparency` feature for RFC 9162 inclusion and consistency

@@ -5,7 +5,7 @@ weight = 90
 +++
 
 ```sh
-cargo install factlog --version 0.6.0 --locked
+cargo install factlog --version 0.6.1 --locked
 ```
 
 For individual records, signed checkpoints and growth proofs, see

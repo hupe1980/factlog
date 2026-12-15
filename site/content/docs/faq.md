@@ -22,6 +22,12 @@ recompute the links or remove a suffix. Keep a head outside the writer and
 Yes. Use [transparency proofs](@/docs/transparency.md) and a signed checkpoint.
 The disclosed line still contains its full body and metadata.
 
+## Can I keep my existing log format?
+
+Yes. With `transparency`, [sign an external tree](@/docs/transparency.md#external-trees)
+over the exact bytes of each entry. Your application validates the log format
+and stores the entries. factlog signs the tree and checks inclusion proofs.
+
 ## Can I verify a backup while the live journal grows?
 
 Yes. Save the head at the backup boundary. Use `--exact-head` on the backup

@@ -22,7 +22,7 @@ fn split(proof: &str) -> Result<(&str, &str)> {
 
 /// Borrow the untrusted signed note inside a C2SP `.tlog-proof` file.
 /// Authenticate it with [`Checkpoint::verify`] or [`Checkpoint::verify_witnessed`],
-/// then check the record with [`Checkpoint::verify_proof`].
+/// then use [`Checkpoint::verify_proof`] for records or [`Checkpoint::verify_leaf_proof`] for bytes.
 ///
 /// # Errors
 /// Rejects an unknown version, missing separator or unsupported size.
@@ -31,8 +31,8 @@ pub fn proof_note(proof: &str) -> Result<&str> {
 }
 
 impl Tree {
-    /// Produce a C2SP `.tlog-proof` for one journal sequence. The proof carries
-    /// the exact signed note, including cosignatures. Supply the record separately.
+    /// Produce a C2SP `.tlog-proof` for a one-based position. The proof carries
+    /// the exact signed note, including cosignatures. Supply the leaf separately.
     ///
     /// # Errors
     /// Rejects an out-of-range sequence or a checkpoint outside this history.
@@ -61,6 +61,20 @@ impl Checkpoint {
     /// Rejects any change to the authenticated note, malformed paths, a wrong
     /// index or a record that fails [`Self::verify_record`].
     pub fn verify_proof(&self, seq: u64, line: &[u8], proof: &str) -> Result<()> {
+        self.verify_record(seq, line, &self.detached_path(seq, proof)?)
+    }
+
+    /// Verify a detached C2SP proof for exact bytes at a one-based position.
+    /// Authenticate [`proof_note`] first. Optional `extra` data is checked for
+    /// canonical encoding and ignored. Use [`Self::verify_proof`] for records.
+    ///
+    /// # Errors
+    /// Rejects a different note, malformed proof, wrong position or leaf mismatch.
+    pub fn verify_leaf_proof(&self, seq: u64, bytes: &[u8], proof: &str) -> Result<()> {
+        self.verify_leaf(seq, bytes, &self.detached_path(seq, proof)?)
+    }
+
+    fn detached_path(&self, seq: u64, proof: &str) -> Result<InclusionProof> {
         let (body, note) = split(proof)?;
         if self.as_str() != note {
             return Err(Error::Invalid(
@@ -88,7 +102,7 @@ impl Checkpoint {
             }
             path.push(Digest::from_bytes(hash));
         }
-        self.verify_record(seq, line, &InclusionProof(path))
+        Ok(InclusionProof(path))
     }
 }
 
@@ -140,6 +154,7 @@ mod tests {
             "x".repeat(MAX_PROOF_BYTES + 1),
         ] {
             assert!(note.verify_proof(3, line, &bad).is_err());
+            assert!(note.verify_leaf_proof(3, line, &bad).is_err());
         }
         let mut fork = Tree::default();
         fork.append(b"other\n");

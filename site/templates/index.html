@@ -23,7 +23,7 @@
   <div class="hero-text">
     <p class="eyebrow">Rust library · MIT or Apache-2.0</p>
     <h1>A tamper-evident <em>audit log</em> for Rust</h1>
-    <p class="lead">Record decisions as JSON Lines. Verify the full SHA-256 chain or prove one record offline without sharing the rest of the journal.</p>
+    <p class="lead">factlog stores decisions as hash-linked JSON Lines. Verify the full chain or prove one record offline without sharing the rest of the journal.</p>
     <p class="actions">
       <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
       <a class="button" href="{{ get_url(path='@/docs/how-it-works.md') }}">How it works</a>
@@ -59,14 +59,14 @@
 <section class="section" aria-labelledby="features">
   <h2 id="features">Journal features</h2>
   <div class="grid">
-    <a class="card" href="{{ get_url(path='@/docs/how-it-works.md') }}#the-chain"><h3>Verifiable by anyone</h3><p>JSON Lines with one canonical encoding. <code>sed -n 1p | sha256sum</code> checks a link.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/how-it-works.md') }}#the-chain"><h3>SHA-256 hash chain</h3><p>Hash any line including its newline and compare the digest with the next record’s <code>prev</code>.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#crash-safety"><h3>Crash-safe</h3><p>Successful appends are durable. A file writer trims an unfinished final line on recovery.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/deliveries.md') }}"><h3>Transactional outbox</h3><p>Store facts and delivery obligations together. Use stable IDs to deduplicate retries.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/signing.md') }}"><h3>Signed</h3><p>Sign each append with Ed25519. Verify the signed history against trusted public keys.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/object-store.md') }}"><h3>Failover on S3</h3><p>Create-only segments decide the one writer. A takeover deposes the old one.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/transparency.md') }}"><h3>Merkle proofs</h3><p>Verify a single record or check append-only growth against signed checkpoints.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/transparency.md') }}"><h3>Merkle proofs</h3><p>Sign an RFC 9162 tree for your existing log. Verify individual entries or check append-only growth.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/raft.md') }}"><h3>Raft group</h3><p>Replicate the journal across voters with automatic leader election.</p></a>
-    <a class="card" href="{{ get_url(path='@/docs/personal-data.md') }}"><h3>Personal data</h3><p>Personal data lives in a spool; the chain keeps a salted reference and stays verifiable.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/personal-data.md') }}"><h3>Personal data</h3><p>Keep identifying bytes in an erasable spool and store only a salted reference in the journal.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#snapshots"><h3>Snapshots</h3><p>Rebuild state from a saved snapshot and replay only later records.</p></a>
   </div>
 </section>

@@ -1,18 +1,21 @@
 +++
-title = "Verify a single record with a Merkle proof"
-description = "Prove one factlog record offline without sharing the journal. Issue signed checkpoints, verify C2SP inclusion proofs and check append-only growth."
+title = "Merkle proofs and signed checkpoints in Rust"
+description = "Verify a record offline or sign an existing log with factlog. Use RFC 9162 Merkle trees, C2SP checkpoints and witness signatures to check inclusion and growth."
 weight = 55
 [extra]
 nav = "Merkle proofs"
 +++
 
-Send the exact record line and a `.tlog-proof` file. The proof contains sibling
-hashes and a signed checkpoint. The recipient checks membership offline using
-an independently trusted origin, public key and expected sequence number.
+A Merkle proof lets a recipient verify one entry without downloading the log.
+Send the exact bytes and a `.tlog-proof` file containing sibling hashes and a
+signed checkpoint. The recipient needs a trusted origin, public key and
+expected sequence number.
+
+Use the CLI for factlog records or the [Rust API for external logs](#external-trees).
 
 ```sh
-cargo install factlog --version 0.6.0 --locked --features transparency
-cargo add factlog@0.6 --features transparency
+cargo install factlog --version 0.6.1 --locked --features transparency
+cargo add factlog@0.6.1 --features transparency
 ```
 
 ## How do I issue a proof?
@@ -85,34 +88,58 @@ and their timestamps. Applications decide how recent a timestamp must be.
 
 ## Rust API
 
-Initialize once with `Publisher::create("publisher", "log.example", key)`.
-Use `Publisher::open` on restart. Keep one publisher per origin. A local
-lock cannot coordinate independent state directories.
+Create a `Publisher` once per log with a dedicated origin, key and protected
+directory. Use `Publisher::open` on restart. A local lock cannot coordinate
+independent copies of the signing key or state.
+
+Call `journal.checkpoint(&mut publisher)` to sign a journal. On
+[Raft](@/docs/raft.md), this signs the node’s committed, applied prefix.
+Publication performs synchronous file I/O.
+
+| What are you verifying? | Inclusion path | Detached C2SP proof |
+|---|---|---|
+| A factlog record and its embedded sequence | `verify_record` | `verify_proof` |
+| Exact bytes at a position | `verify_leaf` | `verify_leaf_proof` |
+
+All four methods take a one-based sequence. The first entry is sequence 1
+in Rust and index 0 in a detached proof.
+
+## External trees
+
+To sign an existing log, append each entry to a `Tree` and call
+`Publisher::checkpoint`. It checks the previous prefix and saves the signed
+head. Repeating the same head returns the saved note.
 
 ```rust
-use factlog::{Journal, PublicKey};
-use factlog::transparency::{Checkpoint, Publisher, proof_note};
+use factlog::{PublicKey, transparency::{Checkpoint, Publisher, Tree, proof_note}};
 
-fn issue(journal: &Journal, publisher: &mut Publisher)
-    -> Result<(Vec<u8>, String), Box<dyn std::error::Error>>
+fn issue(entries: &[&[u8]], publisher: &mut Publisher, seq: u64)
+    -> factlog::transparency::Result<String>
 {
-    let note = journal.checkpoint(publisher)?;
-    let proof = journal.tree().tlog_proof(3, &note)?;
-    Ok((journal.record(3)?.into_line()?, proof))
+    let mut tree = Tree::default();
+    for entry in entries {
+        tree.append(entry);
+    }
+    let head = publisher.checkpoint(&tree)?;
+    tree.tlog_proof(seq, &head)
 }
 
-fn check(line: &[u8], proof: &str, key: PublicKey)
+fn check(bytes: &[u8], seq: u64, proof: &str, key: PublicKey)
     -> factlog::transparency::Result<()>
 {
-    let note = Checkpoint::verify(proof_note(proof)?, "log.example", key)?;
-    note.verify_proof(3, line, proof)
+    let head = Checkpoint::verify(proof_note(proof)?, "log.example", key)?;
+    head.verify_leaf_proof(seq, bytes, proof)
 }
 ```
 
-Use `Checkpoint::verify_witnessed` for witness policies and
-`verify_extension` for growth. On [Raft](@/docs/raft.md), use the running
-node's `checkpoint` and `tlog_proof` methods for committed, applied records.
-Publication performs synchronous file I/O.
+Validate and persist entries before signing. Keep the tree between publications
+and append only new entries. For JSON Lines, preserve the original encoding
+and any newline included in the leaf. Empty and binary leaves are valid.
+Limit untrusted input sizes yourself.
+
+For a witness quorum, collect cosignatures externally. Pass the authenticated
+cosigned checkpoint to `tree.tlog_proof`. The recipient calls
+`Checkpoint::verify_witnessed` on `proof_note(proof)?` before verifying inclusion.
 
 ## Format and cost
 

@@ -20,7 +20,7 @@ changes, including a missing tail.
 Use Rust 1.89 or newer. The default file backend needs no feature flags.
 
 ```sh
-cargo install factlog --version 0.6.0 --locked
+cargo install factlog --version 0.6.1 --locked
 cargo new first-journal
 cd first-journal
 cargo add factlog@0.6
@@ -121,13 +121,18 @@ The recipient checks the sequence, record and signed checkpoint against a
 trusted origin and Ed25519 public key.
 
 ```sh
-cargo install factlog --version 0.6.0 --locked --features transparency
+cargo install factlog --version 0.6.1 --locked --features transparency
 factlog verify-proof log.example "$PUBLIC_KEY" 3 three.jsonl three.tlog-proof
 ```
 
 [Issue a proof and check log growth](https://hupe1980.github.io/factlog/docs/transparency/).
 Keep the publisher directory outside journal backups. Independent witnesses
 can cosign checkpoints to help detect conflicting views.
+
+For an [existing append-only log](https://hupe1980.github.io/factlog/docs/transparency/#external-trees),
+append each entry to `Tree` and call `publisher.checkpoint(&tree)`.
+Verify the exact bytes with `verify_leaf` or `verify_leaf_proof` on an
+authenticated checkpoint.
 
 ## Run the examples and tests
 

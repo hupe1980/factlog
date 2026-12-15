@@ -6,7 +6,7 @@ mod common;
 use common::{filled, lines};
 use factlog::{
     Fact, Journal, SigningKey,
-    transparency::{Checkpoint, MAX_NOTE_BYTES, Publisher},
+    transparency::{Checkpoint, MAX_NOTE_BYTES, Publisher, Tree, proof_note},
 };
 use std::{
     fs,
@@ -15,6 +15,98 @@ use std::{
 };
 
 const ORIGIN: &str = "log.example";
+
+#[test]
+fn external_tree_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("publisher");
+    let key = SigningKey::from_bytes(&[5; 32]);
+    let mut publisher = Publisher::create(&state, ORIGIN, key.clone()).unwrap();
+    let mut tree = Tree::default();
+    let empty = publisher.checkpoint(&tree).unwrap();
+    tree.append(b"");
+    let first = publisher.checkpoint(&tree).unwrap();
+    assert_ne!(empty.root(), first.root());
+    drop(publisher);
+
+    let mut publisher = Publisher::open(&state, ORIGIN, key).unwrap();
+    assert!(publisher.checkpoint(&Tree::default()).is_err());
+    let mut fork = Tree::default();
+    fork.append(b"other");
+    assert!(publisher.checkpoint(&fork).is_err());
+    fork.append(b"later");
+    assert!(publisher.checkpoint(&fork).is_err());
+    assert_eq!(
+        fs::read_to_string(state.join("latest.note")).unwrap(),
+        first.as_str()
+    );
+    assert_eq!(
+        publisher.checkpoint(&tree).unwrap().as_str(),
+        first.as_str()
+    );
+    tree.append(b"later");
+    let next = publisher.checkpoint(&tree).unwrap();
+    next.verify_extension(&first, &tree.consistency_proof(1, 2).unwrap())
+        .unwrap();
+    first
+        .verify_leaf_proof(1, b"", &tree.tlog_proof(1, &first).unwrap())
+        .unwrap();
+}
+
+#[test]
+fn external_leaves_are_exact_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_bytes(&[7; 32]);
+    let mut publisher = Publisher::create(dir.path().join("state"), ORIGIN, key.clone()).unwrap();
+    let large = vec![0; factlog::MAX_LINE_BYTES + 1];
+    let leaves: [&[u8]; 5] = [b"", b"\xff\0", b"{}\n", b"a\nb", &large];
+    let mut tree = Tree::default();
+    for bytes in leaves {
+        tree.append(bytes);
+    }
+    let head = publisher.checkpoint(&tree).unwrap();
+    for (seq, bytes) in (1..).zip(leaves) {
+        let path = tree.inclusion_proof(seq, head.size()).unwrap();
+        let proof = tree.tlog_proof(seq, &head).unwrap();
+        let trusted =
+            Checkpoint::verify(proof_note(&proof).unwrap(), ORIGIN, key.public_key()).unwrap();
+        trusted.verify_leaf(seq, bytes, &path).unwrap();
+        trusted.verify_leaf_proof(seq, bytes, &proof).unwrap();
+        assert!(trusted.verify_record(seq, bytes, &path).is_err());
+        assert!(trusted.verify_proof(seq, bytes, &proof).is_err());
+        assert!(trusted.verify_leaf(seq, b"{}", &path).is_err());
+        assert!(trusted.verify_leaf_proof(seq, b"{}", &proof).is_err());
+        assert!(trusted.verify_leaf(seq - 1, bytes, &path).is_err());
+        assert!(trusted.verify_leaf_proof(seq - 1, bytes, &proof).is_err());
+    }
+}
+
+#[test]
+fn witnessed_external_leaf() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = SigningKey::from_bytes(&[1; 32]);
+    let mut publisher = Publisher::create(dir.path().join("state"), ORIGIN, key.clone()).unwrap();
+    let mut tree = Tree::default();
+    tree.append(b"\xff\0");
+    let head = publisher.checkpoint(&tree).unwrap();
+    // Independent Python cryptography cosignature, timestamp 1700000000, seed [2; 32].
+    let note = format!(
+        "{}— first.example ZKOhIgAAAABlU/EAywMWgzjGU7VfkY1kZZqnNnXnqLtXRUZ1+5JLF8ay8owY4FEYgdgqzo40NEktAlh36Uf60g+/d//y1JZW2rBbDA==\n",
+        head.as_str()
+    );
+    let witnesses = [(
+        "first.example",
+        SigningKey::from_bytes(&[2; 32]).public_key(),
+    )];
+    let authenticate =
+        |text: &str| Checkpoint::verify_witnessed(text, ORIGIN, key.public_key(), &witnesses, 1);
+    assert!(authenticate(head.as_str()).is_err());
+    let proof = tree.tlog_proof(1, &authenticate(&note).unwrap()).unwrap();
+    let trusted = authenticate(proof_note(&proof).unwrap()).unwrap();
+    trusted.verify_leaf_proof(1, b"\xff\0", &proof).unwrap();
+    let stripped = tree.tlog_proof(1, &head).unwrap();
+    assert!(trusted.verify_leaf_proof(1, b"\xff\0", &stripped).is_err());
+}
 
 #[test]
 fn signed_replay_and_prior_checkpoint() {
@@ -208,7 +300,7 @@ fn failed_publish_requires_reopen() {
     fs::remove_dir(&target).unwrap();
     fs::rename(&saved, &target).unwrap();
     assert!(matches!(
-        journal.checkpoint(&mut publisher),
+        publisher.checkpoint(journal.tree()),
         Err(factlog::transparency::Error::PublicationUncertain)
     ));
     drop(publisher);
@@ -329,7 +421,6 @@ async fn merge_and_takeover_preserve_tree() {
 #[test]
 #[ignore = "release measurement over one million leaves"]
 fn million_leaf_paths() {
-    use factlog::transparency::Tree;
     use std::{hint::black_box, time::Instant};
     let mut tree = Tree::default();
     let start = Instant::now();

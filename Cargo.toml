@@ -1,6 +1,6 @@
 [package]
 name         = "factlog"
-version      = "0.6.0"
+version      = "0.6.1"
 edition      = "2024"
 rust-version = "1.89"
 license      = "MIT OR Apache-2.0"
@@ -14,12 +14,12 @@ documentation = "https://docs.rs/factlog"
 include      = ["/src/**", "/vectors/**", "/examples/**", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [features]
-# RFC 9162 proofs, signed checkpoints and witness verification.
+# RFC 9162 proofs and signed checkpoints for journals and external trees.
 transparency = ["serde/derive"]
 # An object journal on any object_store::ObjectStore (S3 and compatibles, GCS, Azure, files).
 # Enable the store client's own feature (object_store/aws, …) in your Cargo.toml.
 object-store = ["dep:bytes", "dep:object_store", "dep:futures-util"]
-# A journal replicated by a Raft group (openraft); bring your own transport.
+# Raft replication through openraft with a caller-provided transport.
 raft = ["dep:openraft", "dep:futures-util", "serde/derive", "dep:tokio"]
 
 [dependencies]
