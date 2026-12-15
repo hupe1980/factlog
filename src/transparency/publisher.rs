@@ -34,10 +34,10 @@ impl Publisher {
     pub fn create(dir: impl AsRef<Path>, origin: &str, key: SigningKey) -> Result<Self> {
         let dir = std::path::absolute(dir)?;
         let latest = Checkpoint::sign(origin, 0, Digest::of(&[]), &key)?;
-        let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir)?;
+        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&dir)?;
+        #[cfg(not(unix))]
+        fs::create_dir(&dir)?;
         let lock = crate::journal::lock(&dir)?;
         fsutil::write_atomic(&dir, LATEST, &[latest.as_str().as_bytes()])?;
         let parent = dir
