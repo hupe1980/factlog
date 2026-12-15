@@ -241,10 +241,10 @@ fn offline_cli_and_bounds() {
     )
     .unwrap();
     journal.append(Fact::new("next", vec![])).unwrap();
-    let stale = cli(&["checkpoint", path, ORIGIN, &first, &state], None);
-    assert_eq!(stale.status.code(), Some(1));
-    assert!(stale.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&stale.stderr).contains("unexpected head"));
+    let output = cli(&["checkpoint", path, ORIGIN, &first, &state], None);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected head"));
     fs::write(
         &new,
         ok(
