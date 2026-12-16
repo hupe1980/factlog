@@ -1143,7 +1143,7 @@ fn scan_indexed(reader: impl Read, trust: &Trust) -> Result<(Replay, u64, u64, S
     let (replay, end, dropped_bytes) =
         verify::scan(reader, trust.clone(), |offset, _, digest, line| {
             #[cfg(feature = "transparency")]
-            index.tree.append(line);
+            index.tree.push(crate::transparency::record_leaf(line));
             #[cfg(not(feature = "transparency"))]
             let _ = line;
             index.entries.push(Entry {

@@ -2,11 +2,12 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
+use super::fields::{self, MAX_FIELDS};
 use super::{Checkpoint, Error, InclusionProof, MAX_NOTE_BYTES, Result, Tree};
 use crate::Digest;
 
-/// Maximum detached proof length including the checkpoint and any extra data.
-pub const MAX_PROOF_BYTES: usize = MAX_NOTE_BYTES + 4096;
+/// Maximum detached proof length including the checkpoint and a record's field list.
+pub const MAX_PROOF_BYTES: usize = MAX_NOTE_BYTES + 8192;
 const HEADER: &str = "c2sp.org/tlog-proof@v1\n";
 
 fn split(proof: &str) -> Result<(&str, &str)> {
@@ -37,11 +38,51 @@ impl Tree {
     /// # Errors
     /// Rejects an out-of-range sequence or a checkpoint outside this history.
     pub fn tlog_proof(&self, seq: u64, checkpoint: &Checkpoint) -> Result<String> {
+        self.detached(seq, checkpoint, None)
+    }
+
+    /// A journal record's proof: the path and the record's field list in `extra`, so a
+    /// verifier can name the fields a different copy changed.
+    pub(crate) fn record_proof(
+        &self,
+        seq: u64,
+        checkpoint: &Checkpoint,
+        line: &[u8],
+    ) -> Result<String> {
+        let digests = fields::fields(line)
+            .ok_or(Error::Invalid("invalid record"))?
+            .into_iter()
+            .map(|(_, digest)| digest)
+            .collect::<Vec<_>>();
+        if fields::leaf_of(&digests) != self.leaf(seq)? {
+            return Err(Error::Invalid("record does not match the tree"));
+        }
+        self.detached(seq, checkpoint, Some(&digests))
+    }
+
+    fn detached(
+        &self,
+        seq: u64,
+        checkpoint: &Checkpoint,
+        digests: Option<&[Digest]>,
+    ) -> Result<String> {
         if self.root(checkpoint.size())? != checkpoint.root() {
             return Err(Error::Invalid("checkpoint does not match tree"));
         }
         let path = self.inclusion_proof(seq, checkpoint.size())?;
-        let mut proof = format!("{HEADER}index {}\n", seq - 1);
+        let mut proof = HEADER.to_owned();
+        if let Some(digests) = digests {
+            let bytes = digests
+                .iter()
+                .flat_map(|d| *d.as_bytes())
+                .collect::<Vec<_>>();
+            proof.push_str("extra ");
+            BASE64.encode_string(bytes, &mut proof);
+            proof.push('\n');
+        }
+        proof.push_str("index ");
+        proof.push_str(&(seq - 1).to_string());
+        proof.push('\n');
         for hash in path.0 {
             BASE64.encode_string(hash.as_bytes(), &mut proof);
             proof.push('\n');
@@ -53,15 +94,41 @@ impl Tree {
 }
 
 impl Checkpoint {
-    /// Verify a detached C2SP proof for the expected one-based sequence and
-    /// exact record line including LF. Any optional `extra` data is unauthenticated
-    /// and ignored after validating its encoding.
+    /// Verify a detached C2SP proof for the expected one-based sequence and exact
+    /// record line including LF.
+    ///
+    /// When the line is not the logged record and the proof carries the record's field
+    /// list (journal proofs do), the error names the fields the copy changed. The list is
+    /// trusted only if it hashes to the leaf this checkpoint includes at `seq`.
     ///
     /// # Errors
-    /// Rejects any change to the authenticated note, malformed paths, a wrong
-    /// index or a record that fails [`Self::verify_record`].
+    /// [`Error::Altered`] names the changed fields. [`Error::Invalid`] for any change to
+    /// the authenticated note, a malformed proof or field list, a wrong index, a line
+    /// that is not a canonical record, or a mismatch without an authentic field list.
     pub fn verify_proof(&self, seq: u64, line: &[u8], proof: &str) -> Result<()> {
-        self.verify_record(seq, line, &self.detached_path(seq, proof)?)
+        let (path, extra) = self.detached_path(seq, proof)?;
+        let original = extra.map(|bytes| digests(&bytes)).transpose()?;
+        check_line(line)?;
+        let parsed = crate::record::parse(&line[..line.len() - 1])
+            .map_err(|_| Error::Invalid("invalid record"))?;
+        if parsed.seq == seq
+            && path
+                .verify_hash(fields::record_leaf(line), seq, self.size(), self.root())
+                .is_ok()
+        {
+            return Ok(());
+        }
+        let Some(original) = original else {
+            return Err(Error::Invalid("record is not in the checkpoint"));
+        };
+        path.verify_hash(fields::leaf_of(&original), seq, self.size(), self.root())
+            .map_err(|_| Error::Invalid("field list is not in the checkpoint"))?;
+        let copy = fields::fields(line).ok_or(Error::Invalid("invalid record"))?;
+        let (fields, missing) = fields::compare(&copy, &original);
+        if fields.is_empty() && missing == 0 {
+            return Err(Error::Invalid("record is not at this position"));
+        }
+        Err(Error::Altered { fields, missing })
     }
 
     /// Verify a detached C2SP proof for exact bytes at a one-based position.
@@ -71,10 +138,10 @@ impl Checkpoint {
     /// # Errors
     /// Rejects a different note, malformed proof, wrong position or leaf mismatch.
     pub fn verify_leaf_proof(&self, seq: u64, bytes: &[u8], proof: &str) -> Result<()> {
-        self.verify_leaf(seq, bytes, &self.detached_path(seq, proof)?)
+        self.verify_leaf(seq, bytes, &self.detached_path(seq, proof)?.0)
     }
 
-    fn detached_path(&self, seq: u64, proof: &str) -> Result<InclusionProof> {
+    fn detached_path(&self, seq: u64, proof: &str) -> Result<(InclusionProof, Option<Vec<u8>>)> {
         let (body, note) = split(proof)?;
         if self.as_str() != note {
             return Err(Error::Invalid(
@@ -82,10 +149,13 @@ impl Checkpoint {
             ));
         }
         let mut fields = body.split('\n').peekable();
-        if let Some(extra) = fields.peek().and_then(|field| field.strip_prefix("extra ")) {
-            BASE64
-                .decode(extra)
-                .map_err(|_| Error::Invalid("invalid detached proof extra data"))?;
+        let mut extra = None;
+        if let Some(data) = fields.peek().and_then(|field| field.strip_prefix("extra ")) {
+            extra = Some(
+                BASE64
+                    .decode(data)
+                    .map_err(|_| Error::Invalid("invalid detached proof extra data"))?,
+            );
             fields.next();
         }
         if seq == 0 || fields.next() != Some(format!("index {}", seq - 1).as_str()) {
@@ -102,84 +172,135 @@ impl Checkpoint {
             }
             path.push(Digest::from_bytes(hash));
         }
-        Ok(InclusionProof(path))
+        Ok((InclusionProof(path), extra))
     }
+}
+
+/// A record's field list from a proof's `extra` data.
+fn digests(bytes: &[u8]) -> Result<Vec<Digest>> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(32) || bytes.len() > MAX_FIELDS * 32 {
+        return Err(Error::Invalid("invalid field list"));
+    }
+    Ok(bytes
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|chunk| Digest::from_bytes(*chunk))
+        .collect())
+}
+
+/// One complete line within the length limit.
+pub(super) fn check_line(line: &[u8]) -> Result<()> {
+    let body = line
+        .strip_suffix(b"\n")
+        .ok_or(Error::Invalid("missing record newline"))?;
+    if line.len() > crate::MAX_LINE_BYTES || body.contains(&b'\n') {
+        return Err(Error::Invalid("invalid record line"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::SigningKey;
+    use crate::transparency::vkey::LogSigner;
 
-    // Root and siblings from sumdb/tlog. Independently signed with Python cryptography.
-    const VECTOR: &str = "c2sp.org/tlog-proof@v1\nindex 2\n\
-        hbDZSnHrBYx6gaTCz0Yd8u85GLu+FhCQc5N4RHJJtZ8=\n\
-        htCuaSmbK1WtjWnIKvOP0GG5wrcDuQHPbwjCwMuLWvM=\n\
-        7U0zgUvIzCG6tXkk53kuvPG6ldbOkEOzOw4K9nLekBA=\n\n\
-        log.example\n6\n7aicC2DtEF+3jXGP8ER8xH3VCP7c6r4RGrwIKAWkKc4=\n\n\
-        — log.example PTTpavcyMtiq2YjM9OXtTu0ufTOYoNX9JblBE9sCH9NLNdvJHOF+Rq0JP+q9ChMtn7IJbMcymkyzBun6f0nLZ6IXpQo=\n";
-
-    #[test]
-    fn detached_vector_and_strict_framing() {
-        let key = SigningKey::from_bytes(&[8; 32]);
-        let note = Checkpoint::verify(proof_note(VECTOR).unwrap(), "log.example", key.public_key())
-            .unwrap();
+    fn intact() -> (Tree, Checkpoint, Vec<&'static [u8]>) {
         let data = include_bytes!("../../vectors/intact.jsonl");
-        let line = data.split_inclusive(|&byte| byte == b'\n').nth(2).unwrap();
         let mut tree = Tree::default();
         tree.append_batch(data);
-        tree.append(b"later\n");
-        assert_eq!(tree.tlog_proof(3, &note).unwrap(), VECTOR);
+        let signer = LogSigner::new("log.example", SigningKey::from_bytes(&[0x42; 32])).unwrap();
+        let note = Checkpoint::sign(&signer, 6, tree.root(6).unwrap(), 1_700_000_000).unwrap();
+        (tree, note, data.split_inclusive(|&b| b == b'\n').collect())
+    }
+
+    #[test]
+    fn record_vector_and_strict_framing() {
+        let (tree, note, lines) = intact();
+        let proof = tree.record_proof(3, &note, lines[2]).unwrap();
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vectors/record-3.tlog-proof");
+        if std::env::var_os("FACTLOG_BLESS").is_some() {
+            std::fs::write(&path, &proof).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            proof,
+            "run `just bless`"
+        );
+        note.verify_proof(3, lines[2], &proof).unwrap();
+        // The tree-only proof carries no field list and still proves the record.
+        let plain = tree.tlog_proof(3, &note).unwrap();
+        assert!(!plain.contains("extra "));
+        note.verify_proof(3, lines[2], &plain).unwrap();
+        assert!(tree.record_proof(3, &note, lines[3]).is_err());
         assert!(tree.tlog_proof(0, &note).is_err());
         assert!(tree.tlog_proof(7, &note).is_err());
-        note.verify_proof(3, line, VECTOR).unwrap();
-        note.verify_proof(3, line, &VECTOR.replace("index", "extra YQ==\nindex"))
-            .unwrap();
+        let index = proof.lines().nth(2).unwrap();
+        assert_eq!(index, "index 2");
         for bad in [
-            VECTOR.replace("@v1", "@v2"),
-            VECTOR.replace("index", "extra YR==\nindex"),
-            VECTOR.replace("index 2", "index 02"),
-            VECTOR.replace("index 2", "index 1"),
-            VECTOR.replace("Z8=", "Z9="),
-            VECTOR.replace("hbDZ", "HbDZ"),
-            VECTOR.replace("index 2", "index 2\r"),
-            format!("{VECTOR}— other AAAAAA==\n"),
-            VECTOR.replace(
-                "index 2",
-                &format!(
-                    "index 2\n{}",
-                    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n".repeat(65)
-                ),
-            ),
+            proof.replace("@v1", "@v2"),
+            proof.replace("index 2", "index 02"),
+            proof.replace("index 2", "index 1"),
+            proof.replace("index 2", "index 2\r"),
+            format!("{proof}— other AAAAAA==\n"),
+            proof.replace("\nindex", "=\nindex"),
             "x".repeat(MAX_PROOF_BYTES + 1),
         ] {
-            assert!(note.verify_proof(3, line, &bad).is_err());
-            assert!(note.verify_leaf_proof(3, line, &bad).is_err());
+            assert!(note.verify_proof(3, lines[2], &bad).is_err());
+            assert!(note.verify_leaf_proof(3, lines[2], &bad).is_err());
         }
         let mut fork = Tree::default();
         fork.append(b"other\n");
-        fork.append_batch(data);
+        fork.append_batch(&lines.concat());
         assert!(fork.tlog_proof(3, &note).is_err());
     }
 
     #[test]
-    fn singleton_has_no_siblings() {
-        let line = include_bytes!("../../vectors/intact.jsonl")
-            .split_inclusive(|&b| b == b'\n')
-            .next()
+    fn field_lists_are_bounded_and_authenticated() {
+        let (tree, note, lines) = intact();
+        let proof = tree.record_proof(3, &note, lines[2]).unwrap();
+        let extra = proof
+            .lines()
+            .nth(1)
+            .unwrap()
+            .strip_prefix("extra ")
             .unwrap();
-        let mut tree = Tree::default();
-        tree.append(line);
-        let note = Checkpoint::sign(
-            "log.example",
-            1,
-            tree.root(1).unwrap(),
-            &SigningKey::from_bytes(&[1; 32]),
-        )
-        .unwrap();
-        let proof = tree.tlog_proof(1, &note).unwrap();
-        assert_eq!(proof, format!("{HEADER}index 0\n\n{}", note.as_str()));
-        note.verify_proof(1, line, &proof).unwrap();
-        assert!(note.verify_proof(0, line, &proof).is_err());
+        let digests = BASE64.decode(extra).unwrap();
+        let doctored = String::from_utf8(lines[2].to_vec())
+            .unwrap()
+            .replace("\"time\":\"2026", "\"time\":\"2025");
+        let with = |bytes: &[u8]| proof.replace(extra, &BASE64.encode(bytes));
+        // Truncated, extended, reordered or flipped lists are not authentic: no names.
+        let mut flipped = digests.clone();
+        flipped[0] ^= 1;
+        let mut swapped = digests.clone();
+        swapped[..64].rotate_left(32);
+        for list in [
+            &digests[..digests.len() - 32],
+            &[&digests[..], &[0; 32]].concat(),
+            &flipped,
+            &swapped,
+        ] {
+            assert!(matches!(
+                note.verify_proof(3, doctored.as_bytes(), &with(list)),
+                Err(Error::Invalid("field list is not in the checkpoint"))
+            ));
+        }
+        for list in [&digests[..31], &[0; 32 * (MAX_FIELDS + 1)][..], &[]] {
+            assert!(
+                matches!(
+                    note.verify_proof(3, lines[2], &with(list)),
+                    Err(Error::Invalid(
+                        "invalid field list"
+                            | "invalid detached proof extra data"
+                            | "invalid detached proof framing"
+                    ))
+                ),
+                "{}",
+                list.len()
+            );
+        }
     }
 }

@@ -8,25 +8,33 @@ use std::{
 };
 
 use factlog::{
-    Journal, MAX_LINE_BYTES, PublicKey,
-    transparency::{Checkpoint, Error, MAX_NOTE_BYTES, MAX_PROOF_BYTES, Publisher, proof_note},
+    Journal, MAX_LINE_BYTES,
+    transparency::{
+        Checkpoint, Error, MAX_NOTE_BYTES, MAX_PROOF_BYTES, Publisher, Vkey, log_vkeys, proof_note,
+    },
 };
 
 pub(super) const HELP: &str = "
 Transparency commands (use journal directories and exact record lines with LF)
+  vkey ORIGIN < SECRET_KEY_FILE
   checkpoint DIR ORIGIN EXPECTED_HEAD STATE_DIR [--init] < SECRET_KEY_FILE
   prove record DIR SEQ
-  prove detached DIR SEQ ORIGIN PUBLIC_KEY NOTE
-  prove inclusion DIR SEQ SIZE
+  prove detached DIR SEQ TRUST NOTE
   prove consistency DIR OLD_SIZE NEW_SIZE
-  verify-checkpoint ORIGIN PUBLIC_KEY NOTE [POLICY]
-  verify-proof ORIGIN PUBLIC_KEY SEQ LINE FILE [POLICY]
-  verify-inclusion ORIGIN PUBLIC_KEY NOTE SEQ LINE PROOF [POLICY]
-  verify-consistency ORIGIN PUBLIC_KEY OLD_NOTE NEW_NOTE PROOF [POLICY]
+  verify-checkpoint TRUST NOTE [POLICY]
+  verify-proof TRUST SEQ LINE PROOF [POLICY]
+  verify-consistency TRUST OLD_NOTE NEW_NOTE PROOF [POLICY]
 
-POLICY is --quorum N NAME PUBLIC_KEY [NAME PUBLIC_KEY ...]";
+vkey     print the log's ML-DSA-44 vkey, then its Ed25519 vkey
+TRUST    a file of the log's vkeys, one per line; every one must have signed.
+         Keep only the ML-DSA-44 line unless a verifier cannot check it.
+POLICY   --quorum N WITNESS_FILE, a file of witness vkeys, one per line
+verify-proof names the fields of a record that differs from the logged one.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Trust files hold a few vkeys of at most 1.8 KB each.
+const MAX_TRUST_BYTES: usize = 64 * 1024;
 
 pub(super) fn run(cmd: &str, args: &[OsString], out: &mut impl Write) -> io::Result<ExitCode> {
     let strings = args
@@ -42,7 +50,10 @@ pub(super) fn run(cmd: &str, args: &[OsString], out: &mut impl Write) -> io::Res
             writeln!(io::stderr(), "factlog: {}", super::escape(&e.to_string()))?;
             if e.downcast_ref::<factlog::Error>()
                 .is_some_and(factlog::Error::is_integrity)
-                || matches!(e.downcast_ref::<Error>(), Some(Error::Invalid(_)))
+                || matches!(
+                    e.downcast_ref::<Error>(),
+                    Some(Error::Invalid(_) | Error::Altered { .. })
+                )
                 || e.downcast_ref::<serde_json::Error>()
                     .is_some_and(|err| !err.is_io())
             {
@@ -59,45 +70,50 @@ fn bounded(path: &str, max: usize) -> Result<Vec<u8>> {
         .take(max as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > max {
-        return Err(Error::Invalid("oversized proof, note or line").into());
+        return Err(Error::Invalid("oversized proof, note, line or key file").into());
     }
     Ok(bytes)
 }
 
-fn note(path: &str) -> Result<String> {
-    String::from_utf8(bounded(path, MAX_NOTE_BYTES)?)
-        .map_err(|_| Error::Invalid("invalid checkpoint UTF-8").into())
+fn text(path: &str, max: usize) -> Result<String> {
+    String::from_utf8(bounded(path, max)?).map_err(|_| Error::Invalid("invalid UTF-8").into())
 }
 
-fn authenticate(path: &str, origin: &str, key: PublicKey, policy: &[&str]) -> Result<Checkpoint> {
-    verify_note(&note(path)?, origin, key, policy)
+/// The vkeys of a file, one per line; blank lines and `#` comments are skipped.
+fn vkeys(path: &str) -> Result<Vec<Vkey>> {
+    let keys = text(path, MAX_TRUST_BYTES)?
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<Vkey>, _>>()?;
+    if keys.is_empty() {
+        return Err(Error::Invalid("no vkeys in the key file").into());
+    }
+    Ok(keys)
 }
 
-fn verify_note(text: &str, origin: &str, key: PublicKey, policy: &[&str]) -> Result<Checkpoint> {
-    if policy.is_empty() {
-        return Ok(Checkpoint::verify(text, origin, key)?);
+fn authenticate(note: &str, trust: &[Vkey], policy: &[&str]) -> Result<Checkpoint> {
+    match policy {
+        [] => Ok(Checkpoint::verify(note, trust)?),
+        ["--quorum", n, file] => Ok(Checkpoint::verify_witnessed(
+            note,
+            trust,
+            &vkeys(file)?,
+            n.parse()?,
+        )?),
+        _ => Err(HELP.into()),
     }
-    let ["--quorum", n, pairs @ ..] = policy else {
-        return Err(HELP.into());
-    };
-    let mut witnesses = Vec::new();
-    for pair in pairs.chunks(2) {
-        let [name, public] = pair else {
-            return Err(HELP.into());
-        };
-        witnesses.push((*name, public.parse()?));
-    }
-    Ok(Checkpoint::verify_witnessed(
-        text,
-        origin,
-        key,
-        &witnesses,
-        n.parse()?,
-    )?)
 }
 
 fn execute(cmd: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
     match (cmd, args) {
+        ("vkey", [origin]) => {
+            for vkey in log_vkeys(origin, &super::read_key()?)? {
+                writeln!(out, "{vkey}")?;
+            }
+            return Ok(());
+        }
         ("checkpoint", [dir, origin, expected, state, init @ ..])
             if matches!(init, [] | ["--init"]) =>
         {
@@ -116,55 +132,36 @@ fn execute(cmd: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
             out.write_all(signed.as_str().as_bytes())?;
             return Ok(());
         }
-        ("prove", ["detached", dir, seq, origin, key, path]) => {
-            let checkpoint = authenticate(path, origin, key.parse()?, &[])?;
+        ("prove", ["detached", dir, seq, trust, note]) => {
+            let checkpoint = Checkpoint::verify(&text(note, MAX_NOTE_BYTES)?, &vkeys(trust)?)?;
             let journal = Journal::open_read_only(dir)?;
-            out.write_all(
-                journal
-                    .tree()
-                    .tlog_proof(seq.parse()?, &checkpoint)?
-                    .as_bytes(),
-            )?;
+            out.write_all(journal.tlog_proof(seq.parse()?, &checkpoint)?.as_bytes())?;
             return Ok(());
-        }
-        ("verify-proof", [origin, key, seq, line, file, policy @ ..]) => {
-            let proof = String::from_utf8(bounded(file, MAX_PROOF_BYTES)?)
-                .map_err(|_| Error::Invalid("invalid proof UTF-8"))?;
-            let trusted = verify_note(proof_note(&proof)?, origin, key.parse()?, policy)?;
-            trusted.verify_proof(seq.parse()?, &bounded(line, MAX_LINE_BYTES)?, &proof)?;
         }
         ("prove", ["record", dir, seq]) => {
             let journal = Journal::open_read_only(dir)?;
             out.write_all(&journal.record(seq.parse()?)?.into_line()?)?;
             return Ok(());
         }
-        ("prove", [kind, dir, first, last]) => {
+        ("prove", ["consistency", dir, old, new]) => {
             let journal = Journal::open_read_only(dir)?;
-            let tree = journal.tree();
-            let (a, b) = (first.parse()?, last.parse()?);
-            match *kind {
-                "inclusion" => serde_json::to_writer(&mut *out, &tree.inclusion_proof(a, b)?)?,
-                "consistency" => serde_json::to_writer(&mut *out, &tree.consistency_proof(a, b)?)?,
-                _ => return Err(HELP.into()),
-            }
+            let proof = journal.consistency_proof(old.parse()?, new.parse()?)?;
+            serde_json::to_writer(&mut *out, &proof)?;
             writeln!(out)?;
             return Ok(());
         }
-        ("verify-checkpoint", [origin, key, path, policy @ ..]) => {
-            authenticate(path, origin, key.parse()?, policy)?;
+        ("verify-checkpoint", [trust, note, policy @ ..]) => {
+            authenticate(&text(note, MAX_NOTE_BYTES)?, &vkeys(trust)?, policy)?;
         }
-        ("verify-inclusion", [origin, key, path, seq, line, proof, policy @ ..]) => {
-            let trusted = authenticate(path, origin, key.parse()?, policy)?;
-            trusted.verify_record(
-                seq.parse()?,
-                &bounded(line, MAX_LINE_BYTES)?,
-                &serde_json::from_slice(&bounded(proof, 8192)?)?,
-            )?;
+        ("verify-proof", [trust, seq, line, file, policy @ ..]) => {
+            let proof = text(file, MAX_PROOF_BYTES)?;
+            let trusted = authenticate(proof_note(&proof)?, &vkeys(trust)?, policy)?;
+            trusted.verify_proof(seq.parse()?, &bounded(line, MAX_LINE_BYTES)?, &proof)?;
         }
-        ("verify-consistency", [origin, key, old, new, proof, policy @ ..]) => {
-            let public = key.parse()?;
-            let before = authenticate(old, origin, public, policy)?;
-            let after = authenticate(new, origin, public, policy)?;
+        ("verify-consistency", [trust, old, new, proof, policy @ ..]) => {
+            let trust = vkeys(trust)?;
+            let before = authenticate(&text(old, MAX_NOTE_BYTES)?, &trust, policy)?;
+            let after = authenticate(&text(new, MAX_NOTE_BYTES)?, &trust, policy)?;
             after.verify_extension(&before, &serde_json::from_slice(&bounded(proof, 8192)?)?)?;
         }
         _ => return Err(HELP.into()),

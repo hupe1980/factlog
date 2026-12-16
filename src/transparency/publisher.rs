@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{Checkpoint, Error, MAX_NOTE_BYTES, Result, Tree};
+use super::{Checkpoint, Error, MAX_NOTE_BYTES, Result, Tree, Vkey, vkey::LogSigner};
 use crate::{Digest, SigningKey, fsutil};
 
 const LATEST: &str = "latest.note";
@@ -17,9 +17,12 @@ const LATEST: &str = "latest.note";
 /// Use one directory per origin and keep it outside journal backups. Never reset
 /// state on error. Local locking cannot protect a rolled-back directory or two
 /// independent copies of a signing key. Keep the directory stable while open.
+///
+/// Every checkpoint carries two signatures by the log: Ed25519 and ML-DSA-44, both
+/// derived from the one [`SigningKey`]. Give verifiers [`Self::vkeys`].
 pub struct Publisher {
     dir: PathBuf,
-    key: SigningKey,
+    signer: LogSigner,
     latest: Checkpoint,
     failed: bool,
     _lock: Arc<File>,
@@ -33,7 +36,8 @@ impl Publisher {
     /// Rejects existing directories, invalid origins and storage failures.
     pub fn create(dir: impl AsRef<Path>, origin: &str, key: SigningKey) -> Result<Self> {
         let dir = std::path::absolute(dir)?;
-        let latest = Checkpoint::sign(origin, 0, Digest::of(&[]), &key)?;
+        let signer = LogSigner::new(origin, key)?;
+        let latest = Checkpoint::sign(&signer, 0, Digest::of(&[]), now())?;
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&dir)?;
         #[cfg(not(unix))]
@@ -47,7 +51,7 @@ impl Publisher {
         fsutil::sync_dir(parent)?;
         Ok(Self {
             dir,
-            key,
+            signer,
             latest,
             failed: false,
             _lock: lock,
@@ -70,16 +74,23 @@ impl Publisher {
         File::open(path)?
             .take(MAX_NOTE_BYTES as u64 + 1)
             .read_to_string(&mut note)?;
-        let latest = Checkpoint::verify(&note, origin, key.public_key())?;
+        let signer = LogSigner::new(origin, key)?;
+        let latest = Checkpoint::verify(&note, &signer.vkeys())?;
         // A previous replacement may have succeeded before a directory sync failed.
         fsutil::sync_dir(&dir)?;
         Ok(Self {
             dir,
-            key,
+            signer,
             latest,
             failed: false,
             _lock: lock,
         })
+    }
+
+    /// The log's vkeys: ML-DSA-44 first, then Ed25519. See [`log_vkeys`](super::log_vkeys).
+    #[must_use]
+    pub fn vkeys(&self) -> [Vkey; 2] {
+        self.signer.vkeys()
     }
 
     /// Last successfully published checkpoint on this handle.
@@ -120,7 +131,7 @@ impl Publisher {
         if size == self.latest.size() {
             return Ok(self.latest.clone());
         }
-        let next = Checkpoint::sign(self.latest.origin(), size, root, &self.key)?;
+        let next = Checkpoint::sign(&self.signer, size, root, now())?;
         // An error after rename leaves the outcome uncertain. Require a fresh open.
         self.failed = true;
         fsutil::write_atomic(&self.dir, LATEST, &[next.as_str().as_bytes()])?;
@@ -128,4 +139,11 @@ impl Publisher {
         self.failed = false;
         Ok(next)
     }
+}
+
+/// Seconds since the Unix epoch for the ML-DSA-44 timestamp; 0 for a clock before 1970.
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }

@@ -22,6 +22,17 @@ recompute the links or remove a suffix. Keep a head outside the writer and
 Yes. Use [transparency proofs](@/docs/transparency.md) and a signed checkpoint.
 The disclosed line still contains its full body and metadata.
 
+## Can a proof show which field of a record was changed?
+
+Yes. `factlog verify-proof` on a changed copy names the changed fields, for example
+`/time, /json/amount`. The proof carries one digest per field of the logged record.
+
+## Is factlog post-quantum?
+
+Its signed checkpoints are: each carries an ML-DSA-44 signature beside Ed25519.
+Pin the [ML-DSA-44 vkey](@/docs/transparency.md#which-key-should-a-verifier-pin).
+Record signatures inside the journal are Ed25519 only.
+
 ## Can I keep my existing log format?
 
 Yes. With `transparency`, [sign an external tree](@/docs/transparency.md#external-trees)

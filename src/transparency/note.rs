@@ -1,52 +1,18 @@
-//! C2SP signed notes with Ed25519 signatures and timestamped cosignatures.
+//! C2SP signed checkpoints: an Ed25519 log signature and an ML-DSA-44 checkpoint
+//! cosignature by the log, plus witness cosignatures of either algorithm.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use sha2::{Digest as _, Sha256};
 
-use super::{Error, Result};
-use crate::{Digest, PublicKey, Signature, SigningKey};
+use super::vkey::{ED25519_COSIGNER, ED25519_LOG, LogSigner, ML_DSA_44, check_name};
+use super::{Error, Result, Vkey};
+use crate::Digest;
 
 /// Maximum signed checkpoint length in bytes, including witness lines.
 pub const MAX_NOTE_BYTES: usize = 128 * 1024;
 
-const LOG: u8 = 0x01;
-const WITNESS: u8 = 0x04;
-
-fn key_id(name: &str, kind: u8, key: PublicKey) -> [u8; 4] {
-    let digest = Sha256::new()
-        .chain_update(name.as_bytes())
-        .chain_update([b'\n', kind])
-        .chain_update(key.as_bytes())
-        .finalize();
-    [digest[0], digest[1], digest[2], digest[3]]
-}
-
-fn check_name(name: &str) -> Result<()> {
-    if name.len() > 255
-        || name.is_empty()
-        || name
-            .chars()
-            .any(|c| c < ' ' || c == '+' || c.is_whitespace())
-    {
-        return Err(Error::Invalid("invalid checkpoint key name"));
-    }
-    Ok(())
-}
-
-fn check_signature(key: PublicKey, message: &str, bytes: &[u8]) -> Result<()> {
-    if bytes
-        .try_into()
-        .is_ok_and(|sig| key.verifies(message.as_bytes(), &Signature::from_bytes(sig)))
-    {
-        Ok(())
-    } else {
-        Err(Error::Invalid("invalid checkpoint signature"))
-    }
-}
-
-/// A signed or verified C2SP checkpoint. Only configured signatures are authenticated.
+/// A signed or verified C2SP checkpoint. Only pinned signatures are authenticated.
 ///
 /// Use a dedicated signing key and a stable, unique origin for each journal.
 /// Keep an earlier trusted checkpoint to check consistency across observations.
@@ -59,12 +25,10 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub(super) fn sign(origin: &str, size: u64, root: Digest, key: &SigningKey) -> Result<Self> {
-        check_name(origin)?;
+    pub(super) fn sign(signer: &LogSigner, size: u64, root: Digest, time: u64) -> Result<Self> {
+        let origin = signer.origin();
         let text = format!("{origin}\n{size}\n{}\n", BASE64.encode(root.as_bytes()));
-        let mut bytes = key_id(origin, LOG, key.public_key()).to_vec();
-        bytes.extend_from_slice(key.signed(text.as_bytes()).as_bytes());
-        let note = format!("{text}\n— {origin} {}\n", BASE64.encode(bytes));
+        let note = format!("{text}\n{}", signer.sign(&text, size, root, time)?);
         if note.len() > MAX_NOTE_BYTES {
             return Err(Error::Invalid("checkpoint too large"));
         }
@@ -76,72 +40,81 @@ impl Checkpoint {
         })
     }
 
-    /// Check the note under a pinned origin and log key. Ignore unknown signatures.
+    /// Check the note against the log's pinned vkeys: every one must have a valid
+    /// signature line. Pin the ML-DSA-44 vkey alone; add the Ed25519 one only where a
+    /// verifier cannot check ML-DSA-44. Unknown signature lines are ignored.
     ///
     /// # Errors
     ///
-    /// Rejects malformed or oversized notes and missing or invalid log signatures.
-    pub fn verify(note: &str, origin: &str, key: PublicKey) -> Result<Self> {
-        Self::authenticate(note, origin, key, &[], 0)
+    /// Rejects malformed or oversized notes, no pinned key, keys of another origin or of
+    /// a witness type, and missing or invalid signatures by a pinned key.
+    pub fn verify(note: &str, log: &[Vkey]) -> Result<Self> {
+        Self::authenticate(note, log, &[], 0)
     }
 
-    /// Also require a quorum of distinct pinned Ed25519 witnesses.
+    /// Also require cosignatures by `quorum` distinct pinned witnesses (Ed25519 type
+    /// 0x04 or ML-DSA-44 type 0x06 vkeys).
     ///
-    /// Witnesses sign the entire checkpoint text with a timestamp. This checks
-    /// authenticity only. It imposes no local clock or freshness policy.
+    /// Witnesses sign the checkpoint with a timestamp. This checks authenticity only.
+    /// It imposes no local clock or freshness policy.
     ///
     /// # Errors
     ///
-    /// In addition to [`Self::verify`], rejects duplicate witness names or keys,
-    /// reuse of the log key, invalid known signatures and an unmet or zero quorum.
+    /// In addition to [`Self::verify`], rejects a witness pinned twice, a witness key that
+    /// is also a log key, invalid signatures by pinned witnesses and an unmet or zero quorum.
     pub fn verify_witnessed(
         note: &str,
-        origin: &str,
-        key: PublicKey,
-        witnesses: &[(&str, PublicKey)],
+        log: &[Vkey],
+        witnesses: &[Vkey],
         quorum: usize,
     ) -> Result<Self> {
-        if quorum == 0 || quorum > witnesses.len() {
+        let names = witnesses.iter().map(Vkey::name).collect::<BTreeSet<_>>();
+        if quorum == 0 || quorum > names.len() {
             return Err(Error::Invalid("invalid witness quorum"));
         }
-        Self::authenticate(note, origin, key, witnesses, quorum)
+        Self::authenticate(note, log, witnesses, quorum)
     }
 
-    fn authenticate(
-        note: &str,
-        origin: &str,
-        key: PublicKey,
-        witnesses: &[(&str, PublicKey)],
-        quorum: usize,
-    ) -> Result<Self> {
+    fn authenticate(note: &str, log: &[Vkey], witnesses: &[Vkey], quorum: usize) -> Result<Self> {
         if note.len() > MAX_NOTE_BYTES
             || !note.ends_with('\n')
             || note.bytes().any(|c| c < b' ' && c != b'\n')
         {
             return Err(Error::Invalid("invalid checkpoint framing"));
         }
+        let origin = log
+            .first()
+            .ok_or(Error::Invalid("no pinned log key"))?
+            .name();
         check_name(origin)?;
+        if log
+            .iter()
+            .any(|k| k.name() != origin || !matches!(k.kind(), ED25519_LOG | ML_DSA_44))
+            || witnesses
+                .iter()
+                // The log signs under its origin: a witness of that name is the log itself.
+                .any(|k| k.name() == origin || !matches!(k.kind(), ED25519_COSIGNER | ML_DSA_44))
+        {
+            return Err(Error::Invalid("pinned key of the wrong origin or role"));
+        }
+        let mut pinned = BTreeSet::new();
+        let log_keys = log.iter().map(Vkey::key_bytes).collect::<BTreeSet<_>>();
+        for key in log.iter().chain(witnesses) {
+            if !pinned.insert((key.name(), key.id())) {
+                return Err(Error::Invalid("duplicate checkpoint signer"));
+            }
+        }
+        if witnesses.iter().any(|w| log_keys.contains(w.key_bytes())) {
+            return Err(Error::Invalid("witness key is also a log key"));
+        }
         let (body, signatures) = note
             .split_once("\n\n")
             .ok_or(Error::Invalid("missing checkpoint signatures"))?;
         let text = &note[..=body.len()];
         let (size, root) = parse_body(body, origin)?;
-        let log = (origin, key_id(origin, LOG, key));
-        let mut trusted = BTreeMap::new();
-        let mut keys = BTreeSet::new();
-        for &(name, public) in witnesses {
-            check_name(name)?;
-            let id = key_id(name, WITNESS, public);
-            if public == key
-                || !keys.insert(public)
-                || trusted.insert(name, (id, public)).is_some()
-                || (name, id) == log
-            {
-                return Err(Error::Invalid("duplicate checkpoint signer"));
-            }
-        }
         let mut seen = BTreeSet::new();
-        let mut count = 0;
+        let mut signed = BTreeSet::new();
+        let mut cosigners = BTreeSet::new();
         for line in signatures.lines() {
             let (name, encoded) = line
                 .strip_prefix("— ")
@@ -157,27 +130,24 @@ impl Checkpoint {
             if !seen.insert((name, *id)) {
                 return Err(Error::Invalid("duplicate checkpoint signature"));
             }
-            if (name, *id) == log {
-                check_signature(key, text, signature)?;
-            } else if let Some(&(expected, public)) = trusted.get(name)
-                && expected == *id
-            {
-                let (timestamp, sig) = signature
-                    .split_first_chunk::<8>()
-                    .ok_or(Error::Invalid("missing witness timestamp"))?;
-                let seconds = u64::from_be_bytes(*timestamp);
-                check_signature(
-                    public,
-                    &format!("cosignature/v1\ntime {seconds}\n{text}"),
-                    sig,
-                )?;
-                count += 1;
+            let is_log = log.iter().find(|k| (k.name(), k.id()) == (name, *id));
+            let is_witness = witnesses.iter().find(|k| (k.name(), k.id()) == (name, *id));
+            let Some(key) = is_log.or(is_witness) else {
+                continue;
+            };
+            if !key.verifies(text, origin, size, root, signature) {
+                return Err(Error::Invalid("invalid checkpoint signature"));
+            }
+            if is_log.is_some() {
+                signed.insert(*id);
+            } else {
+                cosigners.insert(name);
             }
         }
-        if !seen.contains(&log) {
-            return Err(Error::Invalid("missing trusted log signature"));
+        if log.iter().any(|k| !signed.contains(&k.id())) {
+            return Err(Error::Invalid("missing signature by a pinned log key"));
         }
-        if count < quorum {
+        if cosigners.len() < quorum {
             return Err(Error::Invalid("witness quorum unmet"));
         }
         Ok(Self {
@@ -233,6 +203,11 @@ fn parse_body(body: &str, origin: &str) -> Result<(u64, Digest)> {
         .and_then(|b| b.try_into().ok())
         .map(Digest::from_bytes)
         .ok_or(Error::Invalid("invalid checkpoint root"))?;
+    if lines.next().is_some() {
+        return Err(Error::Invalid(
+            "checkpoint extension lines are not supported",
+        ));
+    }
     if size == 0 && root != Digest::of(b"") {
         return Err(Error::Invalid("invalid empty tree root"));
     }
@@ -242,77 +217,200 @@ fn parse_body(body: &str, origin: &str) -> Result<(u64, Digest)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::SigningKey;
+    use crate::transparency::{Tree, vkey::tests::ml_dsa_cosign};
 
-    // Independent Python cryptography Ed25519 vectors, repeated-byte seeds
-    // 1, 2 and 3, Unix timestamp 1700000000, empty SHA-256 tree.
-    const ORIGIN: &str = "journal.example";
-    const NOTE: &str = "journal.example\n0\n47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n\n— journal.example hOIkj2ru9pMteoToWVYSLWEi4//vh/68DygPngLkO+gSqVfTIpWCaPhyBu5RQaq0QzClz8sF3Sc0GLkZa7wXsKXNgAk=\n";
-    const FIRST: &str = "— first.example ZKOhIgAAAABlU/EAKb43siZkRN3cJBGKdwF6MiAlGLimRB40b3sXf3kzVTI5+yP7UssAko69gtdKKtawEhfTVzrgjz78h3O24eBACg==\n";
-    const SECOND: &str = "— second.example xmEOTAAAAABlU/EAvGnL+EZit3nJkjvW8R3rVxxDy8WWE4m+5IS6WVWCSe8At0NWey9AfYcOqzlfw3lwCQ8KrrfFSRzVy/gX7oCjCw==\n";
-    fn public(seed: u8) -> PublicKey {
-        SigningKey::from_bytes(&[seed; 32]).public_key()
+    const ORIGIN: &str = "log.example";
+    const TIME: u64 = 1_700_000_000;
+
+    fn vector(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("vectors")
+            .join(name)
+    }
+
+    /// The vectors' checkpoint: the test key over the record leaves of intact.jsonl.
+    fn signed() -> (LogSigner, Checkpoint) {
+        let signer = LogSigner::new(ORIGIN, SigningKey::from_bytes(&[0x42; 32])).unwrap();
+        let mut tree = Tree::default();
+        tree.append_batch(include_bytes!("../../vectors/intact.jsonl"));
+        let checkpoint =
+            Checkpoint::sign(&signer, tree.size(), tree.root(tree.size()).unwrap(), TIME).unwrap();
+        (signer, checkpoint)
+    }
+
+    fn bless_or_compare(name: &str, text: &str) {
+        if std::env::var_os("FACTLOG_BLESS").is_some() {
+            std::fs::write(vector(name), text).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(vector(name)).unwrap(),
+            text,
+            "{name}: run `just bless`"
+        );
     }
 
     #[test]
-    fn c2sp_vectors() {
-        let checkpoint = Checkpoint::sign(
-            ORIGIN,
-            0,
-            Digest::of(b""),
-            &SigningKey::from_bytes(&[1; 32]),
-        )
-        .unwrap();
-        assert_eq!(checkpoint.as_str(), NOTE);
-        let witnesses = [("first.example", public(2)), ("second.example", public(3))];
-        let note = format!("{NOTE}{FIRST}{SECOND}");
-        let verify = |n: &str, q| Checkpoint::verify_witnessed(n, ORIGIN, public(1), &witnesses, q);
-        assert_eq!(verify(&note, 2).unwrap().as_str(), note);
-        assert!(verify(&format!("{NOTE}{FIRST}"), 2).is_err());
-        assert!(verify(&format!("{NOTE}{FIRST}{FIRST}"), 2).is_err());
-        assert!(verify(&note.replace("lU/E", "lU/F"), 1).is_err());
-        assert!(verify(&note, 0).is_err());
-        assert!(Checkpoint::verify(&note, ORIGIN, public(1)).is_ok());
-        for extra in [
-            ("other", public(2)),
-            ("first.example", public(4)),
-            ("other", public(1)),
+    fn checkpoint_vectors_are_reproduced() {
+        let (signer, checkpoint) = signed();
+        let vkeys = signer.vkeys().map(|k| format!("{k}\n")).concat();
+        bless_or_compare("checkpoint.vkeys", &vkeys);
+        bless_or_compare("checkpoint.note", checkpoint.as_str());
+    }
+
+    #[test]
+    fn either_pinned_key_accepts_and_every_pinned_key_must_sign() {
+        let (signer, checkpoint) = signed();
+        let [pq, ed] = signer.vkeys();
+        let note = checkpoint.as_str();
+        for log in [
+            std::slice::from_ref(&pq),
+            std::slice::from_ref(&ed),
+            &[pq.clone(), ed.clone()],
         ] {
-            assert!(
-                Checkpoint::verify_witnessed(&note, ORIGIN, public(1), &[witnesses[0], extra], 1)
-                    .is_err()
-            );
+            assert_eq!(Checkpoint::verify(note, log).unwrap().as_str(), note);
+        }
+        let lines: Vec<&str> = note.lines().collect();
+        let (ed_line, pq_line) = (lines[4], lines[5]);
+        let without = |line: &str| note.replace(&format!("{line}\n"), "");
+        // Strip either line: a verifier pinning that key rejects, the other still accepts.
+        assert!(Checkpoint::verify(&without(pq_line), std::slice::from_ref(&pq)).is_err());
+        assert!(Checkpoint::verify(&without(pq_line), &[pq.clone(), ed.clone()]).is_err());
+        assert!(Checkpoint::verify(&without(pq_line), std::slice::from_ref(&ed)).is_ok());
+        assert!(Checkpoint::verify(&without(ed_line), std::slice::from_ref(&ed)).is_err());
+        assert!(Checkpoint::verify(&without(ed_line), &[pq.clone(), ed.clone()]).is_err());
+        assert!(Checkpoint::verify(&without(ed_line), std::slice::from_ref(&pq)).is_ok());
+        // Corrupt the ML-DSA-44 line: flip a byte, change the timestamp, truncate, extend.
+        let (prefix, payload) = pq_line.rsplit_once(' ').unwrap();
+        let mut bytes = BASE64.decode(payload).unwrap();
+        let mut damaged = Vec::new();
+        for edit in [12usize, 4, 11, 100, bytes.len() - 1] {
+            let mut b = bytes.clone();
+            b[edit] ^= 1;
+            damaged.push(b);
+        }
+        damaged.push(bytes[..bytes.len() - 1].to_vec());
+        bytes.push(0);
+        damaged.push(bytes);
+        for b in damaged {
+            let bad = note.replace(pq_line, &format!("{prefix} {}", BASE64.encode(&b)));
+            assert!(Checkpoint::verify(&bad, std::slice::from_ref(&pq)).is_err());
+            // A verifier that pins only Ed25519 ignores the ML-DSA-44 line: it is exactly as
+            // strong as Ed25519, which is why the docs say to remove that key.
+            assert!(Checkpoint::verify(&bad, std::slice::from_ref(&ed)).is_ok());
         }
     }
 
     #[test]
-    fn reject_invalid_notes() {
-        let key = SigningKey::from_bytes(&[1; 32]);
-        let name = "a".repeat(255);
-        assert!(Checkpoint::sign(&name, 0, Digest::of(b""), &key).is_ok());
-        assert!(Checkpoint::sign(&"é".repeat(128), 0, Digest::of(b""), &key).is_err());
+    fn roles_names_and_framing() {
+        let (signer, checkpoint) = signed();
+        let [pq, ed] = signer.vkeys();
+        let note = checkpoint.as_str();
+        let other = LogSigner::new("other.example", SigningKey::from_bytes(&[0x42; 32])).unwrap();
+        let witness =
+            Vkey::ed25519_cosigner("w.example", SigningKey::from_bytes(&[2; 32]).public_key())
+                .unwrap();
+        // No key, a key of another origin, a witness key as log key.
+        assert!(Checkpoint::verify(note, &[]).is_err());
+        assert!(Checkpoint::verify(note, &other.vkeys()).is_err());
+        assert!(Checkpoint::verify(note, &[pq.clone(), other.vkeys()[1].clone()]).is_err());
+        assert!(Checkpoint::verify(note, std::slice::from_ref(&witness)).is_err());
+        // A log key pinned as a witness, or a log key twice.
+        let as_witness =
+            Vkey::ed25519_cosigner(ORIGIN, SigningKey::from_bytes(&[0x42; 32]).public_key())
+                .unwrap();
         assert!(
             Checkpoint::verify_witnessed(
-                NOTE,
-                ORIGIN,
-                public(1),
-                &[(&"a".repeat(256), public(2))],
+                note,
+                std::slice::from_ref(&pq),
+                &[as_witness, witness.clone()],
                 1
             )
             .is_err()
         );
-        assert!(Checkpoint::verify(NOTE, ORIGIN, public(2)).is_err());
-        assert!(Checkpoint::verify(NOTE, "other", public(1)).is_err());
-        for note in [
-            NOTE.trim_end().to_owned(),
-            NOTE.replace("\n0\n", "\n1\n"),
-            NOTE.replace("\n0\n", "\n00\n"),
-            NOTE.replace("Ak=", "Al="),
-            NOTE.replace('\n', "\r\n"),
-            NOTE.replace("\n\n", "\nextension\n\n"),
-            format!("{NOTE}— other AAAA\n"),
+        assert!(
+            Checkpoint::verify_witnessed(
+                note,
+                std::slice::from_ref(&pq),
+                std::slice::from_ref(&ed),
+                1
+            )
+            .is_err()
+        );
+        // The log's own ML-DSA-44 key as a witness.
+        assert!(
+            Checkpoint::verify_witnessed(
+                note,
+                std::slice::from_ref(&ed),
+                std::slice::from_ref(&pq),
+                1
+            )
+            .is_err()
+        );
+        assert!(Checkpoint::verify(note, &[pq.clone(), pq.clone()]).is_err());
+        for bad in [
+            note.trim_end().to_owned(),
+            note.replace("\n6\n", "\n7\n"),
+            note.replace("\n6\n", "\n06\n"),
+            note.replace('\n', "\r\n"),
+            note.replace("\n\n", "\nextension\n\n"),
+            format!("{note}— other AAAA\n"),
+            format!("{note}{}\n", note.lines().nth(5).unwrap()),
             "x".repeat(MAX_NOTE_BYTES + 1),
         ] {
-            assert!(Checkpoint::verify(&note, ORIGIN, public(1)).is_err());
+            assert!(
+                Checkpoint::verify(&bad, std::slice::from_ref(&pq)).is_err(),
+                "{bad:.80}"
+            );
         }
+        // Unknown signature lines are ignored.
+        let extra = format!("{note}— other.example AAAAAAAA\n");
+        assert!(Checkpoint::verify(&extra, std::slice::from_ref(&pq)).is_ok());
+    }
+
+    #[test]
+    fn witnesses_of_both_algorithms_count_once_per_name() {
+        let (signer, checkpoint) = signed();
+        let [pq, _] = signer.vkeys();
+        let (size, root) = (checkpoint.size(), checkpoint.root());
+        let (w1, line1) = ml_dsa_cosign([5; 32], "w1.example", TIME + 1, ORIGIN, size, root);
+        // A cosignature from the future still verifies: no clock policy.
+        let (w2, line2) = ml_dsa_cosign([6; 32], "w2.example", u64::MAX, ORIGIN, size, root);
+        let (w1b, line1b) = ml_dsa_cosign([7; 32], "w1.example", TIME, ORIGIN, size, root);
+        let note = format!("{}{line1}{line2}{line1b}", checkpoint.as_str());
+        let witnesses = [w1.clone(), w2.clone(), w1b.clone()];
+        let verify =
+            |n: &str, q| Checkpoint::verify_witnessed(n, std::slice::from_ref(&pq), &witnesses, q);
+        assert!(verify(&note, 2).is_ok());
+        // Two lines by one witness name count once.
+        assert!(verify(&format!("{}{line1}{line1b}", checkpoint.as_str()), 2).is_err());
+        assert!(verify(&note, 3).is_err());
+        assert!(verify(&note, 0).is_err());
+        assert!(
+            verify(
+                &note.replace(&line2, &line2.replace("w2.example", "w3.example")),
+                2
+            )
+            .is_err()
+        );
+        // A cosignature over a different size does not verify.
+        let (_, stale) = ml_dsa_cosign([6; 32], "w2.example", TIME, ORIGIN, size - 1, root);
+        assert!(verify(&format!("{}{line1}{stale}", checkpoint.as_str()), 1).is_err());
+    }
+
+    #[test]
+    fn independent_cosignatures_verify() {
+        // Written by scripts/interop (filippo.io/torchwood, Go crypto/mldsa) over checkpoint.note.
+        let (signer, checkpoint) = signed();
+        let cosigned = std::fs::read_to_string(vector("checkpoint.witnessed")).unwrap();
+        let witnesses: Vec<Vkey> = std::fs::read_to_string(vector("witness.vkeys"))
+            .unwrap()
+            .lines()
+            .map(|l| l.parse().unwrap())
+            .collect();
+        assert!(cosigned.starts_with(checkpoint.as_str()));
+        assert!(
+            Checkpoint::verify_witnessed(&cosigned, &signer.vkeys()[..1], &witnesses, 2).is_ok()
+        );
     }
 }

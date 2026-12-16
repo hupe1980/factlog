@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.7.0 (2026-12-16)
+
+### Upgrade
+
+- Transparency formats change; journal records, signed heads and `vectors/*.jsonl`
+  do not. Re-issue checkpoints and proofs: 0.6 notes and proofs are refused.
+- `Checkpoint::verify(note, &[Vkey])` and `verify_witnessed(note, log, witnesses,
+  quorum)` take C2SP vkeys. Get them from `Publisher::vkeys`,
+  `transparency::log_vkeys` or `factlog vkey ORIGIN < key`.
+- CLI trust arguments are files of vkeys; quorums are `--quorum N WITNESS_FILE`.
+  `prove inclusion` and `verify-inclusion` are removed.
+
+### Added
+
+- Post-quantum checkpoints: an ML-DSA-44 (FIPS 204) signature beside Ed25519, as a
+  C2SP tlog-cosignature under the origin, derived from the same secret. Every pinned
+  vkey must sign. Verified against torchwood (`scripts/interop`).
+- Witnesses may be Ed25519 or ML-DSA-44; each name counts once, and a witness named
+  by the log's origin is refused.
+- Field leaves: `verify-proof` and `Checkpoint::verify_proof` name the fields a
+  changed copy differs in, e.g. `/time, /json/amount`. Use `journal.tlog_proof`.
+  External `Tree` leaves stay plain RFC 9162. New vector `vectors/intact.leaves`.
+- A Status section in the README and on the guarantees page.
+
 ## 0.6.1 (2026-12-15)
 
 - Sign an external Merkle tree with `Publisher::checkpoint`. The publisher

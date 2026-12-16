@@ -103,6 +103,12 @@ impl SigningKey {
         self.signed(&snapshot_message(head, state))
     }
 
+    /// The 32 secret bytes, for deriving the checkpoint keys of `transparency`.
+    #[cfg(feature = "transparency")]
+    pub(crate) fn secret(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
     pub(crate) fn signed(&self, message: &[u8]) -> Signature {
         Signature(self.0.sign(message).to_bytes())
     }

@@ -87,5 +87,21 @@ fn main() -> Result<(), factlog::Error> {
         records as f64 / start.elapsed().as_secs_f64()
     );
     drop(copy);
+
+    // JSON bodies of about the same size: with `transparency`, each top-level member
+    // becomes a named field of the record's tree leaf.
+    let json_dir = work.path().join("json");
+    let mut json = Journal::create(&json_dir)?;
+    let value = serde_json::json!({
+        "id": "0f8e7d6c5b4a3928", "amount": 1234, "unit": "kWh", "status": "settled",
+        "from": "2026-12-01T00:00:00Z", "to": "2026-12-01T00:15:00Z", "note": "x".repeat(60),
+    });
+    let facts = (0..bulk).map(|_| Fact::json("bench.json", &value));
+    json.append_all(facts.collect::<Result<Vec<_>, _>>()?)?;
+    drop(json);
+    let start = Instant::now();
+    let json = Journal::open(&json_dir)?;
+    println!("open JSON bodies:    {:>10.0} records/s", rate(bulk, start));
+    drop(json);
     Ok(())
 }

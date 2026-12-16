@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use super::{Error, Result};
 use crate::Digest;
 
-fn leaf(line: &[u8]) -> Digest {
+pub(super) fn leaf(line: &[u8]) -> Digest {
     Digest::from_bytes(
         Sha256::new()
             .chain_update([0])
@@ -39,12 +39,21 @@ pub struct Tree {
 impl Tree {
     /// Append one leaf, hashing the exact bytes with the RFC 9162 leaf prefix.
     /// Empty and binary leaves are valid. Include any delimiters yourself.
-    /// For journals, supply the validated record including its final LF.
+    /// Journals append their records themselves, with leaves that name each field.
     pub fn append(&mut self, bytes: &[u8]) {
         self.push(leaf(bytes));
     }
 
-    fn push(&mut self, mut hash: Digest) {
+    /// The leaf hash at a one-based position.
+    pub(crate) fn leaf(&self, seq: u64) -> Result<Digest> {
+        seq.checked_sub(1)
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| self.levels.first()?.get(i).copied())
+            .ok_or(Error::Invalid("sequence outside tree"))
+    }
+
+    /// Append a leaf hash computed elsewhere (a journal record's field leaf).
+    pub(crate) fn push(&mut self, mut hash: Digest) {
         for level in &mut self.levels {
             level.push(hash);
             if level.len() % 2 == 1 {
@@ -222,10 +231,20 @@ impl InclusionProof {
     /// # Errors
     /// Rejects out-of-range sequences, incorrect path lengths and root mismatches.
     pub fn verify(&self, bytes: &[u8], seq: u64, size: u64, root: Digest) -> Result<()> {
+        self.verify_hash(leaf(bytes), seq, size, root)
+    }
+
+    pub(super) fn verify_hash(
+        &self,
+        leaf: Digest,
+        seq: u64,
+        size: u64,
+        root: Digest,
+    ) -> Result<()> {
         if seq == 0 || seq > size {
             return Err(Error::Invalid("sequence outside tree"));
         }
-        let (_, computed) = rebuild::<false>(leaf(bytes), seq - 1, size - 1, &self.0)?;
+        let (_, computed) = rebuild::<false>(leaf, seq - 1, size - 1, &self.0)?;
         if computed != root {
             return Err(Error::Invalid("inclusion root mismatch"));
         }

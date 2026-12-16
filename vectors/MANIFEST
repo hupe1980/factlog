@@ -8,6 +8,15 @@
 # records after the last signature. intact.heads lists the head after every record of
 # intact.jsonl. message.sig is a message signature by the test key: its context, message,
 # signed bytes (hex) and signature.
+#
+# Transparency (feature `transparency`, blessed by the library tests): intact.leaves lists every
+# field of intact.jsonl with its digest, each record's leaf and the tree root. checkpoint.note is
+# a checkpoint of intact.jsonl signed by the test key under log.example, with an Ed25519 (0x01)
+# and an ML-DSA-44 (0x06) line; checkpoint.vkeys holds its two vkeys. record-3.tlog-proof is
+# the c2sp.org/tlog-proof of record 3 with its field digests in the extra line.
+# checkpoint.witnessed is the same checkpoint cosigned by an independent implementation
+# (scripts/interop) with the witness keys in witness.vkeys: one ML-DSA-44 (0x06), one
+# Ed25519 (0x04).
 intact.jsonl                    ok      6
 torn.jsonl                      ok      6    20
 prev.jsonl                      broken  4    prev

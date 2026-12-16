@@ -181,3 +181,10 @@ consensus state; it is not part of the format.
 intact journals with their heads, unfinished appends, and one file per way a journal can
 break. [`vectors/intact.heads`](https://github.com/hupe1980/factlog/blob/main/vectors/intact.heads) lists the head after each record of
 `intact.jsonl`. A conforming checker agrees with every line of both.
+
+The transparency vectors fix the proof formats: [`vectors/intact.leaves`](https://github.com/hupe1980/factlog/blob/main/vectors/intact.leaves)
+lists each record's [fields](@/docs/transparency.md#format-and-cost), their digests and
+leaves, and the tree root; `checkpoint.note` and `checkpoint.vkeys` are a checkpoint of
+`intact.jsonl` with its two vkeys; `record-3.tlog-proof` is a detached proof with its field
+list; `checkpoint.witnessed` and `witness.vkeys` hold cosignatures written by an
+independent implementation.

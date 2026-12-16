@@ -260,7 +260,11 @@ async fn a_restarted_node_neither_loses_nor_doubles_records() {
             )
             .unwrap();
             let recovered = group.node(follower).checkpoint(&mut independent).unwrap();
-            assert_eq!(current.as_str(), recovered.as_str());
+            // Same tree head; the ML-DSA-44 line carries its signing time, so notes differ.
+            assert_eq!(
+                (current.size(), current.root()),
+                (recovered.size(), recovered.root())
+            );
             assert_eq!(recovered.size(), 10);
             let proof = group.node(follower).inclusion_proof(1, 10).unwrap();
             let line = journals[0]

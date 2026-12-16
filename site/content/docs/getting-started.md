@@ -11,7 +11,7 @@ nav = "Getting started"
 Use Rust 1.89 or newer. The default file backend needs no feature flags.
 
 ```sh
-cargo install factlog --version 0.6.1 --locked
+cargo install factlog --version 0.7.0 --locked
 cargo new first-journal
 cd first-journal
 cargo add factlog@0.6

@@ -20,7 +20,7 @@ changes, including a missing tail.
 Use Rust 1.89 or newer. The default file backend needs no feature flags.
 
 ```sh
-cargo install factlog --version 0.6.1 --locked
+cargo install factlog --version 0.7.0 --locked
 cargo new first-journal
 cd first-journal
 cargo add factlog@0.6
@@ -117,14 +117,21 @@ retains deliveries until settlement. Deduplicate retries by delivery ID.
 ## Prove one record offline
 
 With `transparency`, share one exact record and a detached Merkle proof.
-The recipient checks the sequence, record and signed checkpoint against a
-trusted origin and Ed25519 public key.
+The recipient checks the sequence, record and signed checkpoint against the
+log's pinned verifier key. If their copy differs from the logged record, the
+check names the changed fields.
 
 ```sh
-cargo install factlog --version 0.6.1 --locked --features transparency
-factlog verify-proof log.example "$PUBLIC_KEY" 3 three.jsonl three.tlog-proof
+cargo install factlog --version 0.7.0 --locked --features transparency
+factlog vkey log.example < checkpoint.key | head -n 1 > log.vkey   # publish this
+factlog verify-proof log.vkey 3 three.jsonl three.tlog-proof
+# factlog: record differs from the logged one at /time, /json/amount
 ```
 
+Every checkpoint is signed with ML-DSA-44 (post-quantum) and Ed25519 under one
+origin, in the [C2SP](https://c2sp.org/tlog-cosignature) formats other
+transparency tools read. Pin the ML-DSA-44 key; keep the Ed25519 key only where a
+verifier cannot check ML-DSA-44 yet.
 [Issue a proof and check log growth](https://hupe1980.github.io/factlog/docs/transparency/).
 Keep the publisher directory outside journal backups. Independent witnesses
 can cosign checkpoints to help detect conflicting views.
@@ -133,6 +140,19 @@ For an [existing append-only log](https://hupe1980.github.io/factlog/docs/transp
 append each entry to `Tree` and call `publisher.checkpoint(&tree)`.
 Verify the exact bytes with `verify_leaf` or `verify_leaf_proof` on an
 authenticated checkpoint.
+
+## Status
+
+Experimental (0.7). The record format is fixed by the test vectors in `vectors/`; any
+change to it is a new major version with new vectors.
+
+- **Tested:** every [guarantee](https://hupe1980.github.io/factlog/docs/guarantees/) has a
+  test that fails without it: property tests, 10 000 seeded failover simulations, drills on
+  two object stores and a Raft cluster, and checkpoints and cosignatures cross-checked
+  with an independent Go implementation.
+- **Not yet:** no external audit and no formal verification. Record signatures inside the
+  journal are Ed25519 only; only checkpoints are also post-quantum (ML-DSA-44, by an
+  unaudited 0.1 crate). C2SP tlog-proof is a draft.
 
 ## Run the examples and tests
 

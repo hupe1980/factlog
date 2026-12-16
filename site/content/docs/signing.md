@@ -87,6 +87,14 @@ public.verify("report.v1", &report, &signature)?; // Error::Signature if not
 - `PublicKey` and `Signature` convert to and from raw bytes (`as_bytes`, `to_bytes`,
   `from_bytes`), print and parse as hex, and serialize as strings.
 
+## Post-quantum
+
+Record signatures are Ed25519. A future quantum computer could forge them. The signed
+[checkpoints](@/docs/transparency.md#which-key-should-a-verifier-pin) of the
+`transparency` feature carry an ML-DSA-44 signature beside the Ed25519 one, derived
+from the same secret. A verifier that pins the ML-DSA-44 key keeps that evidence
+when Ed25519 falls: every record under the checkpoint stays bound to its root.
+
 ## What signing does not do
 
 A trusting reader stops at the last trusted signature, so records **cut** from the end

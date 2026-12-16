@@ -67,6 +67,7 @@ raft-capacity: raft-replay
 # Rewrite the test vectors. A diff there is a format change: a new major version.
 bless:
     FACTLOG_BLESS=1 cargo test --test vectors
+    FACTLOG_BLESS=1 cargo test --lib --features transparency transparency
     git diff --stat -- vectors
 
 # Measure append and verify throughput on this machine.

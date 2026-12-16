@@ -60,8 +60,8 @@ fn dispatch(out: &mut impl Write) -> io::Result<ExitCode> {
         }
         #[cfg(feature = "transparency")]
         Some(
-            cmd @ ("checkpoint" | "prove" | "verify-inclusion" | "verify-consistency"
-            | "verify-checkpoint" | "verify-proof"),
+            cmd @ ("vkey" | "checkpoint" | "prove" | "verify-consistency" | "verify-checkpoint"
+            | "verify-proof"),
         ) => {
             return proofs::run(cmd, &rest, out);
         }

@@ -3,11 +3,16 @@
 
 mod common;
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use common::{filled, lines};
 use factlog::{
-    Fact, Journal, SigningKey,
-    transparency::{Checkpoint, MAX_NOTE_BYTES, Publisher, Tree, proof_note},
+    Fact, Journal, PublicKey, SigningKey,
+    transparency::{
+        Checkpoint, Error, MAX_JSON_MEMBERS, MAX_NOTE_BYTES, Publisher, Tree, Vkey, log_vkeys,
+        proof_note,
+    },
 };
+use sha2::{Digest as _, Sha256};
 use std::{
     fs,
     io::Write,
@@ -15,6 +20,32 @@ use std::{
 };
 
 const ORIGIN: &str = "log.example";
+
+/// The log's vkeys for `key`: ML-DSA-44, then Ed25519.
+fn vkeys(key: &SigningKey) -> [Vkey; 2] {
+    log_vkeys(ORIGIN, key).unwrap()
+}
+
+/// An Ed25519 witness vkey (type 0x04), as a witness operator publishes it.
+fn witness(name: &str, key: PublicKey) -> Vkey {
+    let material = [&[0x04][..], key.as_bytes()].concat();
+    let id = Sha256::new()
+        .chain_update(name.as_bytes())
+        .chain_update(b"\n")
+        .chain_update(&material)
+        .finalize();
+    format!("{name}+{}+{}", hex(&id[..4]), BASE64.encode(material))
+        .parse()
+        .unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
 
 #[test]
 fn external_tree_restart() {
@@ -68,8 +99,7 @@ fn external_leaves_are_exact_bytes() {
     for (seq, bytes) in (1..).zip(leaves) {
         let path = tree.inclusion_proof(seq, head.size()).unwrap();
         let proof = tree.tlog_proof(seq, &head).unwrap();
-        let trusted =
-            Checkpoint::verify(proof_note(&proof).unwrap(), ORIGIN, key.public_key()).unwrap();
+        let trusted = Checkpoint::verify(proof_note(&proof).unwrap(), &vkeys(&key)).unwrap();
         trusted.verify_leaf(seq, bytes, &path).unwrap();
         trusted.verify_leaf_proof(seq, bytes, &proof).unwrap();
         assert!(trusted.verify_record(seq, bytes, &path).is_err());
@@ -94,12 +124,12 @@ fn witnessed_external_leaf() {
         "{}— first.example ZKOhIgAAAABlU/EAywMWgzjGU7VfkY1kZZqnNnXnqLtXRUZ1+5JLF8ay8owY4FEYgdgqzo40NEktAlh36Uf60g+/d//y1JZW2rBbDA==\n",
         head.as_str()
     );
-    let witnesses = [(
+    let witnesses = [witness(
         "first.example",
         SigningKey::from_bytes(&[2; 32]).public_key(),
     )];
-    let authenticate =
-        |text: &str| Checkpoint::verify_witnessed(text, ORIGIN, key.public_key(), &witnesses, 1);
+    let log = &vkeys(&key)[..1];
+    let authenticate = |text: &str| Checkpoint::verify_witnessed(text, log, &witnesses, 1);
     assert!(authenticate(head.as_str()).is_err());
     let proof = tree.tlog_proof(1, &authenticate(&note).unwrap()).unwrap();
     let trusted = authenticate(proof_note(&proof).unwrap()).unwrap();
@@ -182,7 +212,7 @@ fn reserved_lines_and_growth() {
         Publisher::create(dir.path().join("second"), "other", key.clone()).unwrap();
     let other = log.checkpoint(&mut other_publisher).unwrap();
     assert!(other.verify_extension(&before, &proof).is_err());
-    let verified = Checkpoint::verify(after.as_str(), ORIGIN, key.public_key()).unwrap();
+    let verified = Checkpoint::verify(after.as_str(), &vkeys(&key)).unwrap();
     for (seq, line) in (1..).zip(lines(dir.path())) {
         let path = log.tree().inclusion_proof(seq, 4).unwrap();
         assert_eq!(log.record(seq).unwrap().into_line().unwrap(), line);
@@ -218,59 +248,6 @@ fn ok(args: &[&str], secret: Option<&SigningKey>) -> Vec<u8> {
         String::from_utf8_lossy(&out.stderr)
     );
     out.stdout
-}
-
-fn rejected(args: &[&str]) {
-    let output = cli(args, None);
-    assert_eq!(output.stdout, b"");
-    assert_eq!(output.status.code(), Some(1));
-}
-
-#[test]
-fn detached_offline_cli() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_str().unwrap();
-    let journal = filled(dir.path(), 3);
-    let key = SigningKey::from_bytes(&[10; 32]);
-    let public = key.public_key().to_string();
-    let mut publisher = Publisher::create(dir.path().join("state"), ORIGIN, key).unwrap();
-    let old = format!("{path}/old");
-    let detached = format!("{path}/two.tlog-proof");
-    let record = format!("{path}/line");
-    fs::write(&record, journal.record(2).unwrap().into_line().unwrap()).unwrap();
-    fs::write(&old, journal.checkpoint(&mut publisher).unwrap().as_str()).unwrap();
-    fs::write(
-        &detached,
-        ok(
-            &["prove", "detached", path, "2", ORIGIN, &public, &old],
-            None,
-        ),
-    )
-    .unwrap();
-    drop(journal);
-    fs::remove_file(common::file(dir.path())).unwrap();
-    fs::remove_file(&old).unwrap();
-    let verify = ["verify-proof", ORIGIN, &public, "2", &record, &detached];
-    assert_eq!(ok(&verify, None), b"ok\n");
-    rejected(&["verify-proof", ORIGIN, &public, "1", &record, &detached]);
-    rejected(&[
-        "verify-proof",
-        ORIGIN,
-        &public,
-        "2",
-        &record,
-        &detached,
-        "--quorum",
-        "1",
-        "w",
-        &SigningKey::from_bytes(&[4; 32]).public_key().to_string(),
-    ]);
-    fs::write(
-        &detached,
-        vec![b'x'; factlog::transparency::MAX_PROOF_BYTES + 1],
-    )
-    .unwrap();
-    rejected(&verify);
 }
 
 #[test]
@@ -311,81 +288,321 @@ fn failed_publish_requires_reopen() {
     assert_eq!(fs::read_to_string(target).unwrap(), next.as_str());
 }
 
-#[test]
-fn offline_cli_and_bounds() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_str().unwrap();
-    let mut journal = filled(dir.path(), 3);
-    let key = SigningKey::from_bytes(&[10; 32]);
-    let public = key.public_key().to_string();
-    let state = format!("{path}/publisher");
-    let old = format!("{path}/old");
-    let new = format!("{path}/new");
-    let proof = format!("{path}/proof");
-    let record = format!("{path}/record");
-    let first = journal.head().to_string();
-    fs::write(
-        &old,
-        ok(
-            &["checkpoint", path, ORIGIN, &first, &state, "--init"],
-            Some(&key),
-        ),
-    )
-    .unwrap();
-    journal.append(Fact::new("next", vec![])).unwrap();
-    let output = cli(&["checkpoint", path, ORIGIN, &first, &state], None);
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(output.stdout, b"");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected head"));
-    fs::write(
-        &new,
-        ok(
+fn failed(args: &[&str]) -> String {
+    let output = cli(args, None);
+    assert_eq!(output.stdout, b"", "{args:?}");
+    assert_eq!(output.status.code(), Some(1), "{args:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+/// A journal of three records (the third with a JSON body), two checkpoints, the log's
+/// vkeys as files, and the third record with its proof; the journal file is then removed.
+struct Offline {
+    dir: tempfile::TempDir,
+    first: String,
+}
+
+impl Offline {
+    fn file(&self, name: &str) -> String {
+        format!("{}/{name}", self.dir.path().to_str().unwrap())
+    }
+
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap().to_owned();
+        let mut journal = filled(dir.path(), 2);
+        let value = serde_json::json!({"amount": 1234, "unit": "kWh", "note": "a/b~c"});
+        journal
+            .append(Fact::json("reading", &value).unwrap())
+            .unwrap();
+        let key = SigningKey::from_bytes(&[10; 32]);
+        let file = |name: &str| format!("{path}/{name}");
+        let printed = ok(&["vkey", ORIGIN], Some(&key));
+        fs::write(file("log.vkeys"), &printed).unwrap();
+        let printed = String::from_utf8(printed).unwrap();
+        let [first, second]: [&str; 2] = printed.lines().collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(
+            [first.parse::<Vkey>().unwrap(), second.parse().unwrap()],
+            vkeys(&key)
+        );
+        fs::write(
+            file("pq.vkey"),
+            format!("# the log, post-quantum\n{first}\n"),
+        )
+        .unwrap();
+        fs::write(file("ed.vkey"), second).unwrap();
+
+        let state = file("publisher");
+        let first_head = journal.head().to_string();
+        let init = ["checkpoint", &path, ORIGIN, &first_head, &state, "--init"];
+        fs::write(file("old"), ok(&init, Some(&key))).unwrap();
+        journal.append(Fact::new("next", vec![])).unwrap();
+        let refused = failed(&["checkpoint", &path, ORIGIN, &first_head, &state]);
+        assert!(refused.contains("unexpected head"));
+        let head = journal.head().to_string();
+        let next = ok(&["checkpoint", &path, ORIGIN, &head, &state], Some(&key));
+        fs::write(file("new"), next).unwrap();
+        let consistency = ok(&["prove", "consistency", &path, "3", "4"], None);
+        fs::write(file("consistency"), consistency).unwrap();
+        fs::write(file("record"), ok(&["prove", "record", &path, "3"], None)).unwrap();
+        let proof = ok(
             &[
-                "checkpoint",
-                path,
-                ORIGIN,
-                &journal.head().to_string(),
-                &state,
+                "prove",
+                "detached",
+                &path,
+                "3",
+                &file("pq.vkey"),
+                &file("new"),
             ],
-            Some(&key),
-        ),
-    )
-    .unwrap();
-    fs::write(&proof, ok(&["prove", "consistency", path, "3", "4"], None)).unwrap();
-    ok(
-        &["verify-consistency", ORIGIN, &public, &old, &new, &proof],
-        None,
-    );
-    fs::write(&proof, ok(&["prove", "inclusion", path, "2", "3"], None)).unwrap();
-    let selected = ok(&["prove", "record", path, "2"], None);
-    assert_eq!(selected, lines(dir.path())[1]);
-    fs::write(&record, selected).unwrap();
-    drop(journal);
-    fs::remove_file(common::file(dir.path())).unwrap();
-    let args = [
-        "verify-inclusion",
-        ORIGIN,
-        &public,
-        &old,
-        "2",
-        &record,
-        &proof,
+            None,
+        );
+        fs::write(file("record.tlog-proof"), proof).unwrap();
+        drop(journal);
+        fs::remove_file(common::file(dir.path())).unwrap();
+        Self {
+            dir,
+            first: first.to_owned(),
+        }
+    }
+}
+
+#[test]
+fn offline_cli_pins_either_vkey() {
+    let t = Offline::new();
+    let f = |name| t.file(name);
+    for trust in ["pq.vkey", "ed.vkey", "log.vkeys"] {
+        assert_eq!(
+            ok(&["verify-checkpoint", &f(trust), &f("new")], None),
+            b"ok\n"
+        );
+    }
+    let consistency = [
+        "verify-consistency",
+        &f("pq.vkey"),
+        &f("old"),
+        &f("new"),
+        &f("consistency"),
     ];
-    assert_eq!(ok(&args, None), b"ok\n");
-    rejected(&[
+    assert_eq!(ok(&consistency, None), b"ok\n");
+    let verify = [
+        "verify-proof",
+        &f("pq.vkey"),
+        "3",
+        &f("record"),
+        &f("record.tlog-proof"),
+    ];
+    assert_eq!(ok(&verify, None), b"ok\n");
+    failed(&[
+        "verify-proof",
+        &f("pq.vkey"),
+        "2",
+        &f("record"),
+        &f("record.tlog-proof"),
+    ]);
+
+    let witness = witness("w.example", SigningKey::from_bytes(&[4; 32]).public_key());
+    fs::write(f("witnesses"), format!("{witness}\n")).unwrap();
+    failed(&[
         "verify-checkpoint",
-        ORIGIN,
-        &public,
-        &old,
+        &f("pq.vkey"),
+        &f("new"),
         "--quorum",
         "1",
-        "w",
-        &SigningKey::from_bytes(&[4; 32]).public_key().to_string(),
+        &f("witnesses"),
     ]);
-    fs::write(&proof, vec![b' '; 8193]).unwrap();
-    rejected(&args);
-    fs::write(&old, vec![b' '; MAX_NOTE_BYTES + 1]).unwrap();
-    rejected(&["verify-checkpoint", ORIGIN, &public, &old]);
+    let first = &t.first;
+    for bad in [
+        "",
+        "# only a comment\n",
+        "log.example+00000000+AAAA\n",
+        &first[..first.len() - 4],
+    ] {
+        fs::write(f("ed.vkey"), bad).unwrap();
+        failed(&["verify-checkpoint", &f("ed.vkey"), &f("new")]);
+    }
+    fs::write(f("ed.vkey"), vec![b'x'; 64 * 1024 + 1]).unwrap();
+    failed(&["verify-checkpoint", &f("ed.vkey"), &f("new")]);
+    fs::write(
+        f("record.tlog-proof"),
+        vec![b'x'; factlog::transparency::MAX_PROOF_BYTES + 1],
+    )
+    .unwrap();
+    failed(&verify);
+    fs::write(f("old"), vec![b' '; MAX_NOTE_BYTES + 1]).unwrap();
+    failed(&["verify-checkpoint", &f("pq.vkey"), &f("old")]);
+}
+
+#[test]
+fn offline_cli_names_doctored_fields() {
+    let t = Offline::new();
+    let (record, proof, trust) = (
+        t.file("record"),
+        t.file("record.tlog-proof"),
+        t.file("pq.vkey"),
+    );
+    let line = fs::read_to_string(&record).unwrap();
+    for (edit, named) in [
+        (line.replace("1234", "4321"), "at /json/amount"),
+        (
+            line.replace("\"time\":\"2026", "\"time\":\"2025"),
+            "at /time",
+        ),
+        (
+            line.replace(",\"unit\":\"kWh\"", ""),
+            "at /json; 1 logged field missing",
+        ),
+        (line.replace("a/b~c", "a/b~d"), "at /json/note"),
+    ] {
+        fs::write(&record, edit).unwrap();
+        let message = failed(&["verify-proof", &trust, "3", &record, &proof]);
+        assert!(
+            message.contains(&format!("record differs from the logged one {named}")),
+            "{message}"
+        );
+    }
+}
+
+/// A signed journal of varied records, its checkpoint and a verifier trusting it.
+fn tamper_fixture() -> (tempfile::TempDir, Journal, Checkpoint) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut log = Journal::options()
+        .create(true)
+        .sign_with(SigningKey::from_bytes(&[2; 32]))
+        .open(dir.path())
+        .unwrap();
+    let members = |n| {
+        (0..n)
+            .map(|i| (format!("k{i}"), serde_json::json!(i)))
+            .collect::<serde_json::Map<_, _>>()
+    };
+    log.append_all([
+        Fact::new("bytes", b"hello".to_vec()),
+        Fact::json(
+            "obj",
+            &serde_json::json!({"a": 1, "b": [1, 2], "c/~": {"d": "x"}}),
+        )
+        .unwrap(),
+        Fact::json("wide", &members(MAX_JSON_MEMBERS)).unwrap(),
+        Fact::json("over", &members(MAX_JSON_MEMBERS + 1)).unwrap(),
+        Fact::json("list", &serde_json::json!([1, 2])).unwrap(),
+        Fact::new("owing", vec![7]).owe("sink"),
+    ])
+    .unwrap();
+    let key = SigningKey::from_bytes(&[9; 32]);
+    let mut publisher = Publisher::create(dir.path().join("state"), ORIGIN, key.clone()).unwrap();
+    let head = log.checkpoint(&mut publisher).unwrap();
+    let trusted = Checkpoint::verify(head.as_str(), &vkeys(&key)[..1]).unwrap();
+    (dir, log, trusted)
+}
+
+fn line_of(log: &Journal, seq: u64) -> String {
+    String::from_utf8(log.record(seq).unwrap().into_line().unwrap()).unwrap()
+}
+
+/// The fields named for a doctored copy of record `seq`, and how many it lacks.
+fn altered(log: &Journal, trusted: &Checkpoint, seq: u64, copy: &str) -> (Vec<String>, usize) {
+    let proof = log.tlog_proof(seq, trusted).unwrap();
+    match trusted.verify_proof(seq, copy.as_bytes(), &proof) {
+        Err(Error::Altered { fields, missing }) => (fields, missing),
+        other => panic!("record {seq}: {other:?} for {copy}"),
+    }
+}
+
+/// Every record member of every record, edited alone, is named exactly (SC-001, SR-004).
+#[test]
+fn each_record_member_is_named() {
+    let (_dir, log, trusted) = tamper_fixture();
+    for seq in 1..=trusted.size() {
+        let line = line_of(&log, seq);
+        let proof = log.tlog_proof(seq, &trusted).unwrap();
+        trusted.verify_proof(seq, line.as_bytes(), &proof).unwrap();
+        let swap = |from: &str, to: &str| {
+            assert!(line.contains(from), "{from} in {line}");
+            line.replacen(from, to, 1)
+        };
+        let digit = &line[line.find("\"prev\":\"").unwrap() + 8..][..1];
+        let other = if digit == "0" { "1" } else { "0" };
+        let mut edits = vec![
+            (
+                swap(&format!("\"seq\":{seq},"), &format!("\"seq\":{},", seq + 1)),
+                "/seq",
+            ),
+            (swap("\"term\":1,", "\"term\":2,"), "/term"),
+            (swap("\"time\":\"2026", "\"time\":\"2025"), "/time"),
+            (swap("\"kind\":\"", "\"kind\":\"x"), "/kind"),
+            (
+                swap(
+                    &format!("\"prev\":\"{digit}"),
+                    &format!("\"prev\":\"{other}"),
+                ),
+                "/prev",
+            ),
+        ];
+        if line.contains("\"owes\"") {
+            edits.push((swap("[\"sink\"]", "[\"tap\"]"), "/owes"));
+        }
+        for (edit, pointer) in edits {
+            assert_eq!(
+                altered(&log, &trusted, seq, &edit),
+                (vec![pointer.to_owned()], 0)
+            );
+        }
+    }
+    // Base64 bodies are one field.
+    let body = line_of(&log, 1).replace("aGVsbG8=", "aGVsbA==");
+    assert_eq!(altered(&log, &trusted, 1, &body).0, ["/body"]);
+    // A copy of another record gets the fields that differ; a non-canonical copy none.
+    let other = altered(&log, &trusted, 1, &line_of(&log, 2)).0;
+    assert!(
+        ["/seq", "/kind", "/prev"]
+            .iter()
+            .all(|p| other.iter().any(|o| o == p))
+    );
+    assert!(
+        !other.iter().any(|p| p == "/v" || p == "/term"),
+        "{other:?}"
+    );
+    let spaced = line_of(&log, 1).replace(':', ": ");
+    let proof = log.tlog_proof(1, &trusted).unwrap();
+    assert!(matches!(
+        trusted.verify_proof(1, spaced.as_bytes(), &proof),
+        Err(Error::Invalid(_))
+    ));
+}
+
+/// Top-level JSON members are named, escaped, added, removed and capped (SC-001, SR-004).
+#[test]
+fn json_members_are_named() {
+    let (_dir, log, trusted) = tamper_fixture();
+    let named = |seq, from: &str, to: &str| {
+        altered(&log, &trusted, seq, &line_of(&log, seq).replace(from, to))
+    };
+    let pointers = |v: &[&str]| v.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    assert_eq!(named(2, "[1,2]", "[1,3]").0, pointers(&["/json/b"]));
+    assert_eq!(named(2, "\"x\"", "\"y\"").0, pointers(&["/json/c~1~0"]));
+    assert_eq!(
+        named(2, "\"a\":1", "\"a\":1,\"z\":0").0,
+        pointers(&["/json/z"])
+    );
+    assert_eq!(named(2, "\"a\":1,", ""), (pointers(&["/json"]), 1));
+    // A renamed key is a new field and a missing one.
+    assert_eq!(named(2, "\"a\":1", "\"y\":1"), (pointers(&["/json/y"]), 0));
+    // The same key spelled with an escape is the same field: only the body text changed.
+    assert_eq!(named(2, "\"a\":1", "\"\\u0061\":1").0, pointers(&["/json"]));
+    // The 64th member is named; one more member folds the body into one field.
+    assert_eq!(
+        named(3, "\"k63\":63", "\"k63\":0").0,
+        pointers(&["/json/k63"])
+    );
+    assert_eq!(named(4, "\"k64\":64", "\"k64\":0").0, pointers(&["/json"]));
+    assert_eq!(named(5, "[1,2]", "[1,3]").0, pointers(&["/json"]));
+    // A tree-only proof has no field list: a mismatch names nothing.
+    let plain = log.tree().tlog_proof(2, &trusted).unwrap();
+    let copy = line_of(&log, 2).replace("[1,2]", "[1,3]");
+    assert!(matches!(
+        trusted.verify_proof(2, copy.as_bytes(), &plain),
+        Err(Error::Invalid(_))
+    ));
 }
 
 #[cfg(feature = "object-store")]
