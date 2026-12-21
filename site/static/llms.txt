@@ -1,0 +1,26 @@
+# factlog
+
+> A tamper-evident audit log for Rust, as a library and a CLI. Records are JSON Lines linked by SHA-256. Optional features add Merkle proofs with post-quantum checkpoints and witnesses, object-store failover and Raft replication.
+
+Install the library with `cargo add factlog` and the CLI with `cargo install factlog --locked`. Rust 1.89 or newer. MIT or Apache-2.0.
+
+## Docs
+
+- [Getting started](https://hupe1980.github.io/factlog/docs/getting-started/): append two records and verify them against a saved head
+- [How it works](https://hupe1980.github.io/factlog/docs/how-it-works/): what a hash chain proves and what it cannot
+- [The journal](https://hupe1980.github.io/factlog/docs/journal/): append, read, snapshots, crash safety, limits
+- [Owed deliveries](https://hupe1980.github.io/factlog/docs/deliveries/): a transactional outbox in the same write
+- [Signing](https://hupe1980.github.io/factlog/docs/signing/): Ed25519 signatures, trusted keys, rotation
+- [Merkle proofs](https://hupe1980.github.io/factlog/docs/transparency/): offline proofs, ML-DSA-44 checkpoints, witnesses, external logs
+- [Personal data](https://hupe1980.github.io/factlog/docs/personal-data/): erase bytes without breaking the chain
+- [Object store](https://hupe1980.github.io/factlog/docs/object-store/): single-writer failover with conditional writes
+- [Raft group](https://hupe1980.github.io/factlog/docs/raft/): replication, recovery, transport
+- [CLI](https://hupe1980.github.io/factlog/docs/cli/): verify journals and backups, JSON reports, exit codes
+- [Record format](https://hupe1980.github.io/factlog/docs/format/): the exact bytes, for other implementations
+- [Guarantees](https://hupe1980.github.io/factlog/docs/guarantees/): each guarantee with its test, and the limits
+- [FAQ](https://hupe1980.github.io/factlog/docs/faq/)
+
+## Reference
+
+- [Rust API](https://docs.rs/factlog)
+- [Source](https://github.com/hupe1980/factlog)

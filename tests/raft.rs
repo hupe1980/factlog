@@ -279,6 +279,12 @@ async fn a_restarted_node_neither_loses_nor_doubles_records() {
                 .verify(3, 10, journal.tree().root(3).unwrap(), current.root())
                 .unwrap();
             assert!(group.node(follower).inclusion_proof(1, 11).is_err());
+            let request = group.node(follower).witness_request(3, &current).unwrap();
+            assert_eq!(
+                request,
+                journal.tree().witness_request(3, &current).unwrap()
+            );
+            assert!(group.node(follower).witness_request(11, &current).is_err());
         }
     }
 }

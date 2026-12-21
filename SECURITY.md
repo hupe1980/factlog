@@ -10,7 +10,8 @@ A vulnerability is anything that lets a changed, cut or reordered journal verify
 readers see different records in the same bytes, lets two writers both append, loses an
 acknowledged record, lets a message signature pass for a journal signature, or keeps
 erased spool bytes readable. Please also report acceptance of a forged checkpoint,
-invalid Merkle proof or insufficient witness quorum.
+invalid Merkle proof or insufficient witness quorum, and a witness that cosigns a history
+conflicting with one it already cosigned.
 
 ## Scope
 

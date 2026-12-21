@@ -16,7 +16,8 @@
 # the c2sp.org/tlog-proof of record 3 with its field digests in the extra line.
 # checkpoint.witnessed is the same checkpoint cosigned by an independent implementation
 # (scripts/interop) with the witness keys in witness.vkeys: one ML-DSA-44 (0x06), one
-# Ed25519 (0x04).
+# Ed25519 (0x04). checkpoint.cosigned is the checkpoint cosigned by a factlog witness (w3.example)
+# with the key in cosigner.vkey, for other implementations to verify.
 intact.jsonl                    ok      6
 torn.jsonl                      ok      6    20
 prev.jsonl                      broken  4    prev

@@ -64,6 +64,10 @@ raft-replay:
 raft-capacity: raft-replay
     cargo test --release --locked --features raft --lib snapshot_message_beyond_base64 -- --ignored --nocapture
 
+# Check checkpoints, cosignatures and witness requests against torchwood (needs Go and network).
+interop:
+    scripts/interop/run.sh
+
 # Rewrite the test vectors. A diff there is a format change: a new major version.
 bless:
     FACTLOG_BLESS=1 cargo test --test vectors

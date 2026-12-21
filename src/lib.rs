@@ -53,7 +53,7 @@
 //! |---|---|
 //! | (default) | the file [`Journal`], signing, snapshots, outbox and spool |
 //! | `object-store` | `object::ObjectJournal`: the journal in S3, GCS, Azure or any `object_store` store, with failover by conditional writes |
-//! | `transparency` | RFC 9162 proofs, signed checkpoints and witness verification |
+//! | `transparency` | RFC 9162 proofs, post-quantum signed checkpoints and witnesses |
 //! | `raft` | `raft::RaftJournal`: the journal replicated by a Raft group through openraft; you bring the transport |
 //!
 //! Guides, the byte-exact record format and its test vectors are on the

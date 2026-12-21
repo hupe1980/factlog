@@ -11,7 +11,7 @@ Every guarantee below has a test that fails without it. The tests are in the
 
 ## Status
 
-factlog is experimental (0.7). The record format is fixed by the test vectors in
+factlog is experimental. The record format is fixed by the test vectors in
 [`vectors/`](https://github.com/hupe1980/factlog/tree/main/vectors); any change to it is a
 new major version with new vectors.
 
@@ -19,8 +19,9 @@ new major version with new vectors.
   failover simulations, drills on MinIO, SeaweedFS and a three-node Raft cluster, and
   published vectors.
 - **Interoperable:** checkpoints, vkeys and witness cosignatures (Ed25519 and ML-DSA-44)
-  verify both ways with an independent Go implementation (`scripts/interop`).
-- **Not yet:** no external audit and no formal verification. Record signatures inside
+  verify both ways with an independent Go implementation, whose witness server accepts
+  factlog's requests (`scripts/interop`, in CI).
+- **Limits:** no external audit and no formal verification. Record signatures inside
   the journal are Ed25519 only: a quantum attacker could forge a writer's signature, but
   not a checkpoint verified with its ML-DSA-44 key. The ML-DSA-44 implementation is the
   unaudited RustCrypto `ml-dsa` 0.1. The [C2SP tlog-proof](https://c2sp.org/tlog-proof)
@@ -31,6 +32,8 @@ new major version with new vectors.
 | Guarantee | How | Proof |
 |---|---|---|
 | A publisher refuses a conflicting prefix across restarts | Exclusive ownership and a verified latest checkpoint outside journal storage | Competing owner, failed replacement, corrupt state and restored journal tests |
+| A [witness](@/docs/transparency.md#how-do-i-detect-conflicting-views) cosigns only what extends the last checkpoint it cosigned, and remembers it before it answers | A consistency proof against its own signed state, exclusive ownership and an atomic, synced save | forked, shortened and unproven logs, foreign keys and origins, damaged, missing and foreign state, a failed save, a second owner; the state stays byte-identical after every refusal |
+| A quorum's age is never understated | the quorum-th most recent time over distinct witness names | several witnesses and keys at every quorum; an old vector against `--max-age` |
 | [Selective proofs](@/docs/transparency.md) bind exact leaf bytes to a signed prefix | RFC 9162 paths; every pinned vkey (ML-DSA-44, Ed25519) must sign | Binary leaves, stripped, flipped, truncated and re-timestamped signatures, keys in the wrong role, independent cosignatures, malformed paths, witness quorum failures, offline CLI and Raft restart tests |
 | A proof names the fields a copy changed, never a field it did not | Field leaves; names are used only after the proof's field list hashes to the signed leaf | every record member and JSON member changed, added and removed; forged, truncated and oversized field lists; vector `intact.leaves` |
 | A change before the last record is found and named | `prev` is the SHA-256 of the previous line; every open and read checks every link | property tests flip, insert and delete bytes at random |

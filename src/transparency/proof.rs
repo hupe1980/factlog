@@ -204,13 +204,13 @@ pub(super) fn check_line(line: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::SigningKey;
-    use crate::transparency::vkey::LogSigner;
+    use crate::transparency::vkey::Signer;
 
     fn intact() -> (Tree, Checkpoint, Vec<&'static [u8]>) {
         let data = include_bytes!("../../vectors/intact.jsonl");
         let mut tree = Tree::default();
         tree.append_batch(data);
-        let signer = LogSigner::new("log.example", SigningKey::from_bytes(&[0x42; 32])).unwrap();
+        let signer = Signer::new("log.example", SigningKey::from_bytes(&[0x42; 32])).unwrap();
         let note = Checkpoint::sign(&signer, 6, tree.root(6).unwrap(), 1_700_000_000).unwrap();
         (tree, note, data.split_inclusive(|&b| b == b'\n').collect())
     }

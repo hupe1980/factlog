@@ -62,15 +62,43 @@
 //! # Ok(()) }
 //! ```
 //!
-//! For a witness quorum, authenticate the cosigned note with
-//! [`Checkpoint::verify_witnessed`] before verifying inclusion.
+//! # Witnesses
+//!
+//! A log's key can sign two histories. An independent [`Witness`] cosigns a checkpoint only
+//! if it extends the last one it cosigned, so a verifier that requires a quorum of witnesses
+//! sees the one history they all saw. Requests and cosignatures are the
+//! [C2SP witness](https://c2sp.org/tlog-witness) messages: the same request also goes to a
+//! public witness by HTTP POST.
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use factlog::{SigningKey, transparency::{Checkpoint, Publisher, Tree, Witness}};
+//! # let dir = tempfile::tempdir()?;
+//! # let (log_state, witness_state) = (dir.path().join("log"), dir.path().join("witness"));
+//! let mut publisher = Publisher::create(log_state, "log.example", SigningKey::generate()?)?;
+//! let log = publisher.vkeys();
+//! let mut witness = Witness::create(witness_state, "w1.example", SigningKey::generate()?, &log)?;
+//!
+//! let mut tree = Tree::default();
+//! tree.append(b"first");
+//! let note = publisher.checkpoint(&tree)?;
+//! let line = witness.cosign(&tree.witness_request(0, &note)?)?;
+//!
+//! let witnessed = format!("{}{line}", note.as_str());
+//! let pinned = [witness.vkey().clone()];
+//! let trusted = Checkpoint::verify_witnessed(&witnessed, &log, &pinned, 1)?;
+//! assert!(trusted.witnessed_at() > Some(0)); // Unix seconds: how fresh is it?
+//! # Ok(()) }
+//! ```
 
 mod fields;
 mod note;
 mod proof;
 mod publisher;
+mod state;
 mod tree;
 mod vkey;
+mod witness;
 
 use crate::Journal;
 pub use fields::MAX_JSON_MEMBERS;
@@ -80,6 +108,7 @@ pub use proof::{MAX_PROOF_BYTES, proof_note};
 pub use publisher::Publisher;
 pub use tree::{ConsistencyProof, InclusionProof, Tree};
 pub use vkey::{Algorithm, Vkey, log_vkeys};
+pub use witness::{MAX_REQUEST_BYTES, Witness};
 
 /// A malformed proof, invalid checkpoint or unavailable journal.
 #[derive(Debug)]
@@ -95,9 +124,21 @@ pub enum Error {
         /// Logged fields the copy does not have.
         missing: usize,
     },
-    /// Reopen the publisher after an uncertain storage outcome.
+    /// The witness request starts from another size than the last checkpoint cosigned.
+    /// Make it again with [`Tree::witness_request`] from `cosigned`.
+    Conflict {
+        /// The size of the last checkpoint this witness cosigned, 0 for none.
+        cosigned: u64,
+    },
+    /// Two authenticated checkpoints of one size have different roots: the log signed two
+    /// histories. Keep both notes; together they prove it.
+    Fork {
+        /// The size both checkpoints claim.
+        size: u64,
+    },
+    /// Reopen the publisher or witness after an uncertain storage outcome.
     PublicationUncertain,
-    /// Journal or publisher storage failed.
+    /// Journal, publisher or witness storage failed.
     Journal(crate::Error),
 }
 
@@ -105,9 +146,17 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::PublicationUncertain => {
-                f.write_str("checkpoint write failed, reopen the publisher")
+                f.write_str("checkpoint write failed, reopen the publisher or witness")
             }
             Self::Invalid(reason) => f.write_str(reason),
+            Self::Conflict { cosigned } => write!(
+                f,
+                "the witness last cosigned size {cosigned}: make the request from there"
+            ),
+            Self::Fork { size } => write!(
+                f,
+                "the log signed two different histories of size {size}: keep both notes as proof"
+            ),
             Self::Altered { fields, missing } => {
                 f.write_str("record differs from the logged one")?;
                 if !fields.is_empty() {
@@ -127,7 +176,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Journal(err) => Some(err),
-            Self::Invalid(_) | Self::Altered { .. } | Self::PublicationUncertain => None,
+            _ => None,
         }
     }
 }
@@ -305,6 +354,14 @@ impl crate::raft::RaftJournal {
     /// Rejects unavailable state and out-of-range positions.
     pub fn inclusion_proof(&self, seq: u64, size: u64) -> Result<InclusionProof> {
         self.applied_tree(|tree| tree.inclusion_proof(seq, size))
+    }
+
+    /// Ask a witness to cosign a checkpoint. See [`Tree::witness_request`].
+    ///
+    /// # Errors
+    /// Rejects unavailable state, incompatible roots and invalid sizes.
+    pub fn witness_request(&self, old: u64, checkpoint: &Checkpoint) -> Result<String> {
+        self.applied_tree(|tree| tree.witness_request(old, checkpoint))
     }
 
     /// Prove growth between two applied prefixes.

@@ -14,7 +14,7 @@
   "sameAs": {{ config.extra.crate | json_encode | safe }},
   "runtimePlatform": "Rust {{ config.extra.msrv }}+",
   "license": ["https://spdx.org/licenses/MIT.html", "https://spdx.org/licenses/Apache-2.0.html"],
-  "keywords": "Rust audit log, SHA-256 hash chain, Ed25519, ML-DSA-44, post-quantum, Merkle inclusion proofs, transactional outbox, Raft"
+  "keywords": "Rust audit log, SHA-256 hash chain, Ed25519, ML-DSA-44, post-quantum, Merkle inclusion proofs, C2SP witness, transactional outbox, Raft"
 }
 </script>
 {% endblock head %}
@@ -65,6 +65,7 @@
     <a class="card" href="{{ get_url(path='@/docs/signing.md') }}"><h3>Signed</h3><p>Sign each append with Ed25519. Verify the signed history against trusted public keys.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/object-store.md') }}"><h3>Failover on S3</h3><p>Create-only segments decide the one writer. A takeover deposes the old one.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/transparency.md') }}"><h3>Merkle proofs</h3><p>Prove one record offline and name the fields a copy changed. Checkpoints are signed with post-quantum ML-DSA-44 and Ed25519.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/transparency.md') }}#how-do-i-detect-conflicting-views"><h3>Witnesses</h3><p>Independent witnesses cosign only a log that grew. Require a recent quorum to expose forked or withheld histories.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/raft.md') }}"><h3>Raft group</h3><p>Replicate the journal across voters with automatic leader election.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/personal-data.md') }}"><h3>Personal data</h3><p>Keep identifying bytes in an erasable spool and store only a salted reference in the journal.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#snapshots"><h3>Snapshots</h3><p>Rebuild state from a saved snapshot and replay only later records.</p></a>

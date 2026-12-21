@@ -23,7 +23,15 @@
         {"@type": "ListItem", "position": 2, "name": "Docs", "item": "{{ docs.permalink | safe }}"}{% if page %},
         {"@type": "ListItem", "position": 3, "name": {{ page.title | json_encode | safe }}, "item": "{{ page.permalink | safe }}"}{% endif %}
       ]
-    }
+    }{% if page and page.extra.faq %},
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {%- for part in page.content | split(pat="<h2") %}{% if not loop.first %}{% set qa = part | split(pat="</h2>") %}{% set q = "<h2" ~ qa[0] %}
+        {"@type": "Question", "name": {{ q | striptags | replace(from="🔗", to="") | trim | json_encode | safe }}, "acceptedAnswer": {"@type": "Answer", "text": {{ qa[1] | striptags | trim | json_encode | safe }}}}{% if not loop.last %},{% endif %}
+        {%- endif %}{% endfor %}
+      ]
+    }{% endif %}
   ]
 }
 </script>

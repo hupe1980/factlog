@@ -1,6 +1,6 @@
 +++
-title = "Documentation"
-description = "Learn how to append, replay and verify a Rust audit log with factlog. Explore Merkle proofs, Ed25519 signing, the transactional outbox and Raft replication."
+title = "Rust audit log documentation"
+description = "Learn how to append, replay and verify a Rust audit log with factlog. Guides for Merkle proofs, witnesses, signing, the outbox and Raft."
 sort_by = "weight"
 template = "docs-section.html"
 page_template = "docs-page.html"

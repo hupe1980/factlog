@@ -1,5 +1,5 @@
 +++
-title = "Raft replication and recovery"
+title = "Replicate an audit log with Raft"
 description = "Replicate a journal across three or five voters with openraft. Configure transport, monitor quorum health and recover a node."
 weight = 80
 [extra]
@@ -13,7 +13,7 @@ commit with two of three or three of five voters. Each node stores the full
 journal. You supply an authenticated transport.
 
 ```sh
-cargo add factlog@0.6 --features raft
+cargo add factlog --features raft
 ```
 
 ```rust

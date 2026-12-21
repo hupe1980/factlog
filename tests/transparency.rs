@@ -8,8 +8,8 @@ use common::{filled, lines};
 use factlog::{
     Fact, Journal, PublicKey, SigningKey,
     transparency::{
-        Checkpoint, Error, MAX_JSON_MEMBERS, MAX_NOTE_BYTES, Publisher, Tree, Vkey, log_vkeys,
-        proof_note,
+        Checkpoint, Error, MAX_JSON_MEMBERS, MAX_NOTE_BYTES, MAX_REQUEST_BYTES, Publisher, Tree,
+        Vkey, Witness, log_vkeys, proof_note,
     },
 };
 use sha2::{Digest as _, Sha256};
@@ -317,10 +317,11 @@ impl Offline {
             .unwrap();
         let key = SigningKey::from_bytes(&[10; 32]);
         let file = |name: &str| format!("{path}/{name}");
-        let printed = ok(&["vkey", ORIGIN], Some(&key));
-        fs::write(file("log.vkeys"), &printed).unwrap();
-        let printed = String::from_utf8(printed).unwrap();
-        let [first, second]: [&str; 2] = printed.lines().collect::<Vec<_>>().try_into().unwrap();
+        let print = |args: &[&str]| String::from_utf8(ok(args, Some(&key))).unwrap();
+        let first = print(&["vkey", ORIGIN]);
+        let second = print(&["vkey", ORIGIN, "--ed25519"]);
+        fs::write(file("log.vkeys"), format!("{first}{second}")).unwrap();
+        let (first, second) = (first.trim_end(), second.trim_end());
         assert_eq!(
             [first.parse::<Vkey>().unwrap(), second.parse().unwrap()],
             vkeys(&key)
@@ -667,5 +668,427 @@ fn million_leaf_paths() {
     eprintln!(
         "1M eight-byte leaves {built:?}, 10k inclusion paths generated and verified {:?}",
         start.elapsed()
+    );
+}
+
+/// A log and its publisher, to witness.
+struct Log {
+    dir: tempfile::TempDir,
+    key: SigningKey,
+    tree: Tree,
+    publisher: Publisher,
+}
+
+impl Log {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let key = SigningKey::from_bytes(&[21; 32]);
+        let publisher = Publisher::create(dir.path().join("log"), ORIGIN, key.clone()).unwrap();
+        Self {
+            dir,
+            key,
+            tree: Tree::default(),
+            publisher,
+        }
+    }
+
+    fn grow(&mut self, leaves: impl IntoIterator<Item = u8>) -> Checkpoint {
+        for leaf in leaves {
+            self.tree.append(&[leaf]);
+        }
+        self.publisher.checkpoint(&self.tree).unwrap()
+    }
+
+    /// The same key signing a tree of its own choice: what a dishonest log does.
+    fn forked(&self, name: &str, leaves: &[u8]) -> (Tree, Checkpoint) {
+        let mut tree = Tree::default();
+        for leaf in leaves {
+            tree.append(&[*leaf]);
+        }
+        let mut other =
+            Publisher::create(self.dir.path().join(name), ORIGIN, self.key.clone()).unwrap();
+        let note = other.checkpoint(&tree).unwrap();
+        (tree, note)
+    }
+
+    fn witness(&self) -> (std::path::PathBuf, SigningKey, Witness) {
+        let state = self.dir.path().join("witness");
+        let key = SigningKey::from_bytes(&[22; 32]);
+        let witness = Witness::create(&state, "w.example", key.clone(), &vkeys(&self.key)).unwrap();
+        (state, key, witness)
+    }
+}
+
+#[test]
+fn witness_follows_a_growing_log() {
+    let mut log = Log::new();
+    let trust = vkeys(&log.key);
+    let (state, key, mut witness) = log.witness();
+    assert_eq!(witness.latest().size(), 0);
+    let pinned = [witness.vkey().clone()];
+    assert_eq!(pinned[0], log_vkeys("w.example", &key).unwrap()[0]);
+
+    // An empty log, a first checkpoint, growth across a restart, and the same size again.
+    let empty = log.grow([]);
+    witness
+        .cosign(&log.tree.witness_request(0, &empty).unwrap())
+        .unwrap();
+    let first = log.grow(1..=3);
+    let line = witness
+        .cosign(&log.tree.witness_request(0, &first).unwrap())
+        .unwrap();
+    let note = format!("{}{line}", first.as_str());
+    let trusted = Checkpoint::verify_witnessed(&note, &trust, &pinned, 1).unwrap();
+    assert!(trusted.witnessed_at().unwrap() > 1_700_000_000);
+    assert_eq!(witness.latest().as_str(), note);
+    assert!(Witness::open(&state, "w.example", key.clone(), &trust).is_err());
+    drop(witness);
+
+    // Pinning fewer of the log's keys later keeps the state.
+    let mut witness = Witness::open(&state, "w.example", key, &trust[..1]).unwrap();
+    assert_eq!(witness.latest().as_str(), note);
+    let next = log.grow(4..=7);
+    let request = log.tree.witness_request(3, &next).unwrap();
+    witness.cosign(&request).unwrap();
+    assert_eq!(witness.latest().size(), 7);
+    witness
+        .cosign(&log.tree.witness_request(7, &next).unwrap())
+        .unwrap();
+    // The request is the C2SP body: old size, base64 hashes, a blank line and the note.
+    let (head, body) = request.split_once("\n\n").unwrap();
+    assert_eq!(body, next.as_str());
+    let lines = head.lines().collect::<Vec<_>>();
+    assert_eq!(lines[0], "old 3");
+    assert_eq!(lines.len(), 1 + 4);
+    assert!(
+        lines[1..]
+            .iter()
+            .all(|l| BASE64.decode(l).unwrap().len() == 32)
+    );
+    // Any log line survives in the state, lines of strangers do not.
+    let last = log.grow([8]);
+    let stranger = format!("{}— other.example AAAAAAAA\n", last.as_str());
+    let noisy = log
+        .tree
+        .witness_request(7, &last)
+        .unwrap()
+        .replace(last.as_str(), &stranger);
+    let line = witness.cosign(&noisy).unwrap();
+    let saved = fs::read_to_string(state.join("latest.note")).unwrap();
+    assert_eq!(saved, format!("{}{line}", last.as_str()));
+}
+
+#[test]
+fn witness_refusals_change_nothing() {
+    let mut log = Log::new();
+    let (state, _, mut witness) = log.witness();
+    let first = log.grow(1..=3);
+    witness
+        .cosign(&log.tree.witness_request(0, &first).unwrap())
+        .unwrap();
+    let next = log.grow(4..=7);
+    let good = log.tree.witness_request(3, &next).unwrap();
+    let saved = fs::read(state.join("latest.note")).unwrap();
+
+    let (fork3, note3) = log.forked("fork3", &[1, 2, 9]);
+    let (fork2, note2) = log.forked("fork2", &[1, 2]);
+    let (fork5, note5) = log.forked("fork5", &[1, 2, 9, 4, 5]);
+    // Two roots at one size prove a fork, whatever old size the request names.
+    for old in [0, 3] {
+        assert!(matches!(
+            witness.cosign(&fork3.witness_request(old, &note3).unwrap()),
+            Err(Error::Fork { size: 3 })
+        ));
+    }
+    // A stale start names the right one.
+    for old in [0, 2, 4] {
+        assert!(matches!(
+            witness.cosign(&log.tree.witness_request(old, &next).unwrap()),
+            Err(Error::Conflict { cosigned: 3 })
+        ));
+    }
+    let shrunk = fork2
+        .witness_request(2, &note2)
+        .unwrap()
+        .replace("old 2", "old 3");
+    let hash = good.lines().nth(1).unwrap();
+    let other = BASE64.encode([7; 32]);
+    let stranger = {
+        let key = SigningKey::from_bytes(&[23; 32]);
+        let mut publisher = Publisher::create(log.dir.path().join("s"), ORIGIN, key).unwrap();
+        publisher.checkpoint(&log.tree).unwrap()
+    };
+    let renamed = {
+        let dir = log.dir.path().join("r");
+        let mut publisher = Publisher::create(dir, "other.example", log.key.clone()).unwrap();
+        publisher.checkpoint(&log.tree).unwrap()
+    };
+    // Without the log's Ed25519 line, then without its ML-DSA-44 line.
+    let signatures = next.as_str().lines().skip(4).collect::<Vec<_>>();
+    let [no_ed25519, no_ml_dsa] =
+        [0, 1].map(|i| next.as_str().replace(&format!("{}\n", signatures[i]), ""));
+    let many = format!("{other}\n").repeat(60);
+    for bad in [
+        shrunk,
+        fork5.witness_request(3, &note5).unwrap(),
+        good.replacen(hash, &other, 1),
+        good.replacen(&format!("{hash}\n"), "", 1),
+        good.replacen(hash, &format!("{hash}\n{hash}"), 1),
+        good.replacen(hash, &format!("{many}{hash}"), 1),
+        good.replacen(hash, "AAAA", 1),
+        good.replacen("old 3", "old 03", 1),
+        good.replacen("old 3", "old +3", 1),
+        good.replacen("old 3", "old", 1),
+        good.replacen("old 3\n", "", 1),
+        good.replace(next.as_str(), stranger.as_str()),
+        good.replace(next.as_str(), renamed.as_str()),
+        good.replace(next.as_str(), &no_ed25519),
+        good.replace(next.as_str(), &no_ml_dsa),
+        good.replace("\n7\n", "\n8\n"),
+        good[..good.len() - 1].to_owned(),
+        String::new(),
+        format!("{good}{}", "x".repeat(MAX_REQUEST_BYTES)),
+    ] {
+        let refused = witness.cosign(&bad);
+        assert!(
+            matches!(refused, Err(Error::Invalid(_))),
+            "{refused:?} for {bad:.60}"
+        );
+    }
+    // Limits apply before any hash or signature is checked.
+    let oversized = "x".repeat(MAX_REQUEST_BYTES + 1);
+    let lines = |n| format!("old 3\n{}\nnot a note", format!("{other}\n").repeat(n));
+    for (bad, reason) in [
+        (oversized, "oversized witness request"),
+        (lines(64), "invalid witness request"),
+        (lines(63), "invalid checkpoint framing"),
+    ] {
+        assert_eq!(witness.cosign(&bad).unwrap_err().to_string(), reason);
+    }
+    assert_eq!(fs::read(state.join("latest.note")).unwrap(), saved);
+    assert_eq!(witness.latest().as_str().as_bytes(), saved);
+    witness.cosign(&good).unwrap();
+}
+
+#[test]
+fn witness_state_is_its_own_and_never_restarts() {
+    let mut log = Log::new();
+    let trust = vkeys(&log.key);
+    let first = log.grow(1..=3);
+    let request = log.tree.witness_request(0, &first).unwrap();
+    let new = log.dir.path().join("new");
+    // Not the log's name, nor its secret under another name, whichever of its keys is pinned.
+    let key = SigningKey::from_bytes(&[22; 32]);
+    assert!(Witness::create(&new, ORIGIN, key.clone(), &trust).is_err());
+    assert!(Witness::create(&new, "bad name", key.clone(), &trust).is_err());
+    assert!(Witness::create(&new, "w.example", key.clone(), &[]).is_err());
+    for pinned in &trust {
+        let pinned = std::slice::from_ref(pinned);
+        assert!(Witness::create(&new, "w.example", log.key.clone(), pinned).is_err());
+    }
+    assert!(!new.exists());
+
+    let (state, key, mut witness) = log.witness();
+    let open = |name: &str, key: &SigningKey, trust: &[Vkey]| {
+        Witness::open(&state, name, key.clone(), trust).map(drop)
+    };
+    assert!(Witness::create(&state, "w.example", key.clone(), &trust).is_err());
+    witness.cosign(&request).unwrap();
+    drop(witness);
+    let other = SigningKey::from_bytes(&[24; 32]);
+    assert!(open("w2.example", &key, &trust).is_err());
+    assert!(open("w.example", &other, &trust).is_err());
+    assert!(
+        open(
+            "w.example",
+            &key,
+            &log_vkeys("other.example", &log.key).unwrap()
+        )
+        .is_err()
+    );
+
+    let target = state.join("latest.note");
+    let saved = fs::read_to_string(&target).unwrap();
+    for bad in [
+        "",
+        first.as_str(),
+        &saved.replace("\n3\n", "\n2\n"),
+        &saved[..90],
+    ] {
+        fs::write(&target, bad).unwrap();
+        assert!(open("w.example", &key, &trust).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), bad);
+    }
+    fs::remove_file(&target).unwrap();
+    assert!(open("w.example", &key, &trust).is_err());
+    fs::write(&target, saved).unwrap();
+    open("w.example", &key, &trust).unwrap();
+}
+
+#[test]
+fn witness_gives_no_line_without_saving() {
+    let mut log = Log::new();
+    let (state, key, mut witness) = log.witness();
+    let first = log.grow(1..=3);
+    let request = log.tree.witness_request(0, &first).unwrap();
+    let (target, saved) = (state.join("latest.note"), state.join("saved"));
+    fs::rename(&target, &saved).unwrap();
+    fs::create_dir(&target).unwrap();
+    assert!(matches!(witness.cosign(&request), Err(Error::Journal(_))));
+    fs::remove_dir(&target).unwrap();
+    fs::rename(&saved, &target).unwrap();
+    assert!(matches!(
+        witness.cosign(&request),
+        Err(Error::PublicationUncertain)
+    ));
+    drop(witness);
+    let mut witness = Witness::open(&state, "w.example", key, &vkeys(&log.key)).unwrap();
+    assert_eq!(witness.latest().size(), 0);
+    witness.cosign(&request).unwrap();
+}
+
+#[test]
+fn requests_need_a_checkpoint_of_this_history() {
+    let mut log = Log::new();
+    let first = log.grow(1..=3);
+    let (_, foreign) = log.forked("fork", &[1, 2, 9]);
+    assert!(log.tree.witness_request(0, &foreign).is_err());
+    assert!(log.tree.witness_request(4, &first).is_err());
+    let mut short = Tree::default();
+    short.append(&[1]);
+    assert!(short.witness_request(0, &first).is_err());
+}
+
+/// Request, cosign and verify: three commands from a checkpoint to a quorum (SC-004).
+#[test]
+fn witness_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = |name: &str| format!("{}/{name}", dir.path().to_str().unwrap());
+    let (journal, trust, state, request) = (f("j"), f("trust"), f("state"), f("request"));
+    let (log, key) = (
+        SigningKey::from_bytes(&[10; 32]),
+        SigningKey::from_bytes(&[11; 32]),
+    );
+    fs::write(&trust, ok(&["vkey", ORIGIN], Some(&log))).unwrap();
+    fs::write(f("witnesses"), ok(&["vkey", "w.example"], Some(&key))).unwrap();
+    let writer = filled(dir.path().join("j").as_path(), 3);
+    let head = writer.head().to_string();
+    let publisher = f("publisher");
+    let checkpoint = ["checkpoint", &journal, ORIGIN, &head, &publisher, "--init"];
+    fs::write(f("note"), ok(&checkpoint, Some(&log))).unwrap();
+
+    let prove =
+        |old: &str, note: &str| ok(&["prove", "extension", &journal, old, &trust, note], None);
+    fs::write(&request, prove("0", &f("note"))).unwrap();
+    let cosign = ["cosign", "w.example", &trust, &state, &request];
+    let init = [&cosign[..], &["--init"]].concat();
+    let line = ok(&init, Some(&key));
+    let note = [fs::read(f("note")).unwrap(), line].concat();
+    fs::write(f("witnessed"), note).unwrap();
+    let (pinned, witnessed) = (f("witnesses"), f("witnessed"));
+    let quorum = ["--quorum", "1", &pinned];
+    let verify = [&["verify-checkpoint", &trust, &witnessed][..], &quorum].concat();
+    assert_eq!(ok(&verify, None), b"ok\n");
+    assert_eq!(
+        ok(&[&verify[..], &["--max-age", "3600"]].concat(), None),
+        b"ok\n"
+    );
+
+    // The same request again starts too early; the message says where to start.
+    let again = cli(&cosign, Some(&key));
+    assert_eq!((again.status.code(), again.stdout.len()), (Some(1), 0));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("last cosigned size 3"));
+}
+
+/// `--max-age` judges the newest note only: the vector's cosignature is from 2023.
+#[test]
+fn a_quorum_can_be_required_to_be_recent() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = |name: &str| format!("{}/{name}", dir.path().to_str().unwrap());
+    let vector = |name: &str| format!("{}/vectors/{name}", env!("CARGO_MANIFEST_DIR"));
+    let (old, trust) = (vector("checkpoint.cosigned"), vector("checkpoint.vkeys"));
+    let policy = ["--quorum", "1", &vector("cosigner.vkey")];
+    let hour = [&policy[..], &["--max-age", "3600"]].concat();
+    let verify = ["verify-checkpoint", &trust, &old];
+    ok(&[&verify[..], &policy].concat(), None);
+    assert!(failed(&[&verify[..], &hour].concat()).contains("older than --max-age"));
+
+    fs::create_dir(f("j")).unwrap();
+    fs::copy(vector("intact.jsonl"), f("j/journal.jsonl")).unwrap();
+    let mut journal = Journal::open(f("j")).unwrap();
+    journal.append(Fact::new("more", vec![])).unwrap();
+    let log = SigningKey::from_bytes(&[0x42; 32]);
+    let mut publisher = Publisher::create(f("log"), ORIGIN, log.clone()).unwrap();
+    let note = journal.checkpoint(&mut publisher).unwrap();
+    let key = SigningKey::from_bytes(&[0x43; 32]);
+    let mut witness = Witness::create(f("w"), "w3.example", key, &vkeys(&log)).unwrap();
+    let request = journal.tree().witness_request(0, &note).unwrap();
+    witness.cosign(&request).unwrap();
+    fs::write(f("next"), witness.latest().as_str()).unwrap();
+    let growth = journal.consistency_proof(6, 7).unwrap();
+    fs::write(f("growth"), serde_json::to_vec(&growth).unwrap()).unwrap();
+    let (next, growth) = (f("next"), f("growth"));
+    let grown = ["verify-consistency", &trust, &old, &next, &growth];
+    ok(&[&grown[..], &hour].concat(), None);
+}
+
+#[test]
+fn wrong_arguments_print_readable_usage() {
+    for args in [
+        &["cosign"][..],
+        &["prove", "inclusion"],
+        &["vkey"],
+        &["verify-checkpoint", "a"],
+    ] {
+        let out = cli(args, None);
+        assert_eq!(
+            (out.status.code(), out.stdout.len()),
+            (Some(2), 0),
+            "{args:?}"
+        );
+        let message = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            message.lines().count() > 10 && !message.contains("\\n"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "release measurement over one million leaves"]
+fn million_leaf_cosignatures() {
+    let mut log = Log::new();
+    let (_, _, mut witness) = log.witness();
+    for i in 0_u64..1_000_000 {
+        log.tree.append(&i.to_be_bytes());
+    }
+    let mut old = 0;
+    let (mut requests, mut cosigned) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    for _ in 0..100 {
+        log.tree.append(b"next");
+        let note = log.publisher.checkpoint(&log.tree).unwrap();
+        let start = std::time::Instant::now();
+        let request = log.tree.witness_request(old, &note).unwrap();
+        requests += start.elapsed();
+        let start = std::time::Instant::now();
+        witness.cosign(&request).unwrap();
+        cosigned += start.elapsed();
+        old = note.size();
+    }
+    // What the durable save alone costs here: a synced file, a rename and a synced directory.
+    let start = std::time::Instant::now();
+    for _ in 0..100 {
+        let temp = log.dir.path().join("temp");
+        let mut file = fs::File::create(&temp).unwrap();
+        file.write_all(&[0; 6700]).unwrap();
+        file.sync_all().unwrap();
+        fs::rename(&temp, log.dir.path().join("saved")).unwrap();
+        fs::File::open(log.dir.path()).unwrap().sync_all().unwrap();
+    }
+    eprintln!(
+        "per checkpoint at 1M leaves: request {:?}, cosign {:?}, of which saving about {:?}",
+        requests / 100,
+        cosigned / 100,
+        start.elapsed() / 100
     );
 }

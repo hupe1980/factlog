@@ -254,22 +254,25 @@ impl InclusionProof {
 
 /// RFC 9162 consistency path, serialized as an array of lowercase hex digests.
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
-pub struct ConsistencyProof(#[serde(deserialize_with = "read_path::<_, 65>")] Vec<Digest>);
+pub struct ConsistencyProof(
+    #[serde(deserialize_with = "read_path::<_, 65>")] pub(super) Vec<Digest>,
+);
 
 impl ConsistencyProof {
     /// Check two authenticated roots and their sizes in chronological order.
     ///
     /// # Errors
-    /// Rejects decreasing sizes, incorrect path lengths and root mismatches.
+    /// [`Error::Fork`] for two roots at one size. Rejects decreasing sizes, incorrect path
+    /// lengths and root mismatches.
     pub fn verify(&self, old: u64, new: u64, old_root: Digest, new_root: Digest) -> Result<()> {
         if old > new {
             return Err(Error::Invalid("decreasing tree size"));
         }
         if old == 0 || old == new {
-            if !self.0.is_empty()
-                || (old == 0 && old_root != Digest::of(&[]))
-                || (old == new && old_root != new_root)
-            {
+            if old == new && old_root != new_root {
+                return Err(Error::Fork { size: old });
+            }
+            if !self.0.is_empty() || (old == 0 && old_root != Digest::of(&[])) {
                 return Err(Error::Invalid("invalid trivial consistency proof"));
             }
             return Ok(());

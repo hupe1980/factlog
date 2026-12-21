@@ -1,14 +1,16 @@
 +++
-title = "CLI and auditing"
+title = "Verify an audit log from the command line"
 description = "Verify a Rust audit log, check a saved head, list pending deliveries and validate individual records with the factlog CLI."
 weight = 90
+[extra]
+nav = "CLI and auditing"
 +++
 
 ```sh
-cargo install factlog --version 0.7.0 --locked
+cargo install factlog --locked
 ```
 
-For individual records, signed checkpoints and growth proofs, see
+For individual records, signed checkpoints, growth proofs and witnesses, see
 [transparency commands](@/docs/transparency.md). Install the CLI with `--features transparency`.
 
 ## How do I verify a backup?
@@ -54,7 +56,6 @@ or deliveries. Use one anchor per command.
 | `--exact-head SEQ:DIGEST` | The complete input ends at this head. Implies `--strict`. |
 | `--strict` | No torn final line or, with trusted keys, unsigned tail. |
 | `--key PUBLIC_KEY` | Require a valid signature. Repeat to allow additional signers. |
-
 
 Without strict mode a torn final line is ignored. With keys, every signer must
 be allowed and the accepted prefix ends at the last trusted signature.

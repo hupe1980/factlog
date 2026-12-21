@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.8.0 (2026-12-21)
+
+### Upgrade
+
+- `factlog vkey NAME` prints the ML-DSA-44 vkey only. Add `--ed25519` for the classical one.
+- Records, checkpoints, proofs and vkeys are unchanged.
+
+### Added
+
+- `transparency::Witness` cosigns another log's checkpoints: only what the log signed and
+  what extends the last checkpoint cosigned, saved durably before the signature is
+  returned. It reports a request from the wrong size (`Error::Conflict`) and a log that
+  signed two histories of one size (`Error::Fork`).
+- `Tree::witness_request` and `RaftJournal::witness_request` make the C2SP `add-checkpoint`
+  request that any C2SP witness accepts. CLI: `prove extension` and `cosign`.
+- `Checkpoint::witnessed_at` tells since when a whole quorum vouches for a checkpoint.
+  CLI: `--quorum N FILE --max-age SECONDS`.
+- CI checks checkpoints, cosignatures and witness requests against torchwood and its
+  witness server (`just interop`). New vectors `checkpoint.cosigned` and `cosigner.vkey`.
+
+### Fixed
+
+- Wrong arguments to a transparency command print readable usage instead of one escaped line.
+- Install commands in the docs name no version, so they cannot go stale.
+
 ## 0.7.0 (2026-12-16)
 
 ### Upgrade

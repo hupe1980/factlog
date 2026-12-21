@@ -1,6 +1,6 @@
 +++
-title = "Merkle proofs and post-quantum signed checkpoints in Rust"
-description = "Verify a record offline, learn which field a copy changed, or sign an existing log with factlog. RFC 9162 Merkle trees, C2SP checkpoints signed with ML-DSA-44 and Ed25519, and witness cosignatures."
+title = "Merkle proofs, post-quantum checkpoints and witnesses"
+description = "Prove one log record offline in Rust, name the fields a copy changed and detect a forked log with C2SP witnesses and ML-DSA-44 checkpoints."
 weight = 55
 [extra]
 nav = "Merkle proofs"
@@ -15,21 +15,20 @@ record, verification names the fields that changed.
 Use the CLI for factlog records or the [Rust API for external logs](#external-trees).
 
 ```sh
-cargo install factlog --version 0.7.0 --locked --features transparency
-cargo add factlog@0.7.0 --features transparency
+cargo install factlog --locked --features transparency
+cargo add factlog --features transparency
 ```
 
 ## How do I issue a proof?
 
 Choose a unique origin and a dedicated key. Create the key once in a
-protected directory. `factlog vkey` prints the log's two verifier keys:
-ML-DSA-44 first, then Ed25519. Publish them independently of the proofs.
+protected directory. `factlog vkey` prints the log's ML-DSA-44 verifier key.
+Publish it independently of the proofs.
 
 ```sh
 umask 077
 factlog keygen > checkpoint.key
-factlog vkey log.example < checkpoint.key > log.vkeys
-head -n 1 log.vkeys > log.ml-dsa.vkey
+factlog vkey log.example < checkpoint.key > log.vkey
 ```
 
 For a stopped file journal, set `HEAD_6` to the independently saved head
@@ -38,7 +37,7 @@ at size six. The signer checks the exact head and rejects unfinished lines.
 ```sh
 factlog checkpoint journal log.example "$HEAD_6" publisher --init < checkpoint.key > six.note
 factlog prove record journal 3 > three.jsonl
-factlog prove detached journal 3 log.ml-dsa.vkey six.note > three.tlog-proof
+factlog prove detached journal 3 log.vkey six.note > three.tlog-proof
 ```
 
 Use `--init` once. The publisher locks its state directory and saves
@@ -52,15 +51,13 @@ signature and an ML-DSA-44 [checkpoint cosignature](https://c2sp.org/tlog-cosign
 (post-quantum, NIST FIPS 204). Both keys derive from the one 32-byte secret.
 
 A trust file holds vkeys, one per line; every key in it must have signed.
-Pin the ML-DSA-44 vkey. Keep the Ed25519 vkey only for a verifier that cannot
-check ML-DSA-44 yet, and remove it there as soon as it can: a verifier that
-accepts Ed25519 alone is only as strong as Ed25519, however many other
-signatures the note carries. Trust ends when the classical key is removed,
-not when the post-quantum one is added.
+Pin the ML-DSA-44 vkey. For a verifier that cannot check ML-DSA-44, print the
+Ed25519 one with `factlog vkey log.example --ed25519`. A verifier that accepts
+Ed25519 alone is only as strong as Ed25519.
 
 Any [C2SP](https://c2sp.org/signed-note) verifier reads the note. The
-signatures interoperate with [torchwood](https://pkg.go.dev/filippo.io/torchwood);
-`scripts/interop` checks both directions.
+signatures and witness requests are tested against
+[torchwood](https://pkg.go.dev/filippo.io/torchwood), an independent Go implementation.
 
 ## How do I verify a record offline?
 
@@ -68,7 +65,7 @@ Preserve the final newline. The CLI prints `ok` on success. A failed check
 exits with status 1. Usage and file errors exit with status 2.
 
 ```sh
-factlog verify-proof log.ml-dsa.vkey 3 three.jsonl three.tlog-proof
+factlog verify-proof log.vkey 3 three.jsonl three.tlog-proof
 ```
 
 If the line differs from the logged record, the proof's field list names what changed:
@@ -77,9 +74,9 @@ If the line differs from the logged record, the proof's field list names what ch
 factlog: record differs from the logged one at /time, /json/amount
 ```
 
-Inclusion proves membership at the signed size. It cannot establish freshness
-or the truth of a claim. The line discloses its entire body, metadata and previous
-digest. Keep [personal data](@/docs/personal-data.md) out of records.
+Inclusion proves membership at the signed size, not the truth of a claim. For
+freshness, [require recent witnesses](#how-fresh-is-a-checkpoint). The line
+discloses its entire body, metadata and previous digest. Keep [personal data](@/docs/personal-data.md) out of records.
 
 A detached proof of a journal record carries one SHA-256 digest per field.
 A field with few possible values can be guessed from its digest, so share a
@@ -93,7 +90,7 @@ Save the earlier note. Reuse the same publisher directory, key and origin.
 ```sh
 factlog checkpoint journal log.example "$HEAD_9" publisher < checkpoint.key > nine.note
 factlog prove consistency journal 6 9 > growth.proof
-factlog verify-consistency log.ml-dsa.vkey six.note nine.note growth.proof
+factlog verify-consistency log.vkey six.note nine.note growth.proof
 ```
 
 A shorter journal or conflicting prefix stops publication. After a storage
@@ -102,20 +99,64 @@ copy. Initializing a new directory loses rollback protection.
 
 ## How do I detect conflicting views?
 
-Require independent witnesses that retain their previous checkpoints and
-verify consistency. Choose quorums whose intersection contains an honest
-witness. Pass a [cosigned note](https://c2sp.org/tlog-cosignature) to
-`prove detached` and add a policy to the verification command. A witness file
-holds witness vkeys: Ed25519 (type 0x04) or ML-DSA-44 (type 0x06). Each witness
-name counts once, whichever of its keys signed. A witness named like the log's
-origin is refused: that name is the log's own.
+A signing key can sign two histories, one for each reader. An independent
+[witness](https://c2sp.org/tlog-witness) remembers the last checkpoint it
+cosigned and cosigns the next one only if it extends that. A verifier that
+requires a quorum of witnesses sees the history they all saw.
+
+The log asks, starting from the size the witness last cosigned (0 at first):
 
 ```sh
-factlog verify-proof log.ml-dsa.vkey 3 three.jsonl three.tlog-proof --quorum 2 witnesses.vkeys
+factlog prove extension journal 0 log.vkey nine.note > request
 ```
 
-The log's pinned keys are always required. The verifier checks witness
-signatures and their timestamps. Applications decide how recent a timestamp must be.
+The witness runs elsewhere, with its own key and state directory:
+
+```sh
+factlog keygen > witness.key
+factlog vkey w1.example < witness.key > w1.vkey                                  # publish this
+factlog cosign w1.example log.vkey w1-state request --init < witness.key > w1.sig
+```
+
+Append the signature lines of all witnesses to the note, in any order, and use
+it like any other note:
+
+```sh
+cat nine.note w1.sig w2.sig > witnessed.note
+cat w1.vkey w2.vkey > witnesses.vkeys
+factlog verify-checkpoint log.vkey witnessed.note --quorum 2 witnesses.vkeys --max-age 86400
+```
+
+Use `--init` once per log. If the request starts from another size, the witness
+names the right one. If the log signed two histories of one size, it says so:
+keep both notes, they prove it.
+
+The request is a standard C2SP message, so a public witness takes it unchanged:
+
+```sh
+curl --data-binary @request https://witness.example/add-checkpoint > w2.sig
+```
+
+Protect the witness's state directory like the publisher's: a witness that
+forgets can be made to vouch for a second history. It trusts the first
+checkpoint it sees, so start it early. Choose quorums whose intersection
+contains an honest witness.
+
+## How fresh is a checkpoint?
+
+An old checkpoint stays valid forever, so a log could withhold newer records.
+Each cosignature carries the time at which the witness vouched for the
+checkpoint as the latest it knew. `--max-age SECONDS` rejects a note unless the
+whole quorum signed within that time. Cosigning an unchanged log again, from
+its own size, renews the time. In Rust, read `Checkpoint::witnessed_at`.
+
+## Which witness keys count?
+
+A witness file holds witness vkeys: ML-DSA-44 (type 0x06) or Ed25519 (type
+0x04). Each name counts once, whichever of its keys signed. A witness named
+like the log's origin is refused: that name is the log's own. The log's pinned
+keys are always required. Every `verify-` command takes `--quorum`;
+`verify-consistency` applies the maximum age to the newer note.
 
 ## Rust API
 
@@ -153,6 +194,27 @@ All four methods take a one-based sequence. The first entry is sequence 1
 in Rust and index 0 in a detached proof. `Checkpoint::verify_witnessed` adds
 a witness quorum.
 
+To run a witness, create a `Witness` once per log and answer requests. Transport
+is yours: the request and the returned line are the body and the response of a
+C2SP `add-checkpoint` call.
+
+```rust
+use factlog::transparency::{Error, Witness};
+
+fn answer(witness: &mut Witness, request: &str) -> (u16, String) {
+    match witness.cosign(request) {
+        Ok(line) => (200, line),
+        Err(Error::Conflict { cosigned }) => (409, format!("{cosigned}\n")),
+        Err(Error::Journal(_) | Error::PublicationUncertain) => (500, String::new()), // reopen it
+        Err(refused) => (422, refused.to_string()),
+    }
+}
+```
+
+The log makes requests with `journal.tree().witness_request(old, &note)`, on Raft with
+`journal.witness_request(old, &note)`. A C2SP server also answers 400, 403 and 404 for
+malformed requests, bad signatures and unknown logs.
+
 ## External trees
 
 To sign an existing log, append each entry to a `Tree` and call
@@ -187,9 +249,9 @@ between publications and append only new entries. For JSON Lines, preserve
 the original encoding and any newline included in the leaf. Empty and binary
 leaves are valid. Limit untrusted input sizes yourself.
 
-For a witness quorum, collect cosignatures externally. Pass the authenticated
-cosigned checkpoint to `tree.tlog_proof`. The recipient calls
-`Checkpoint::verify_witnessed` on `proof_note(proof)?` before verifying inclusion.
+For a witness quorum, make a request with `tree.witness_request` and append the
+signature lines to the note. Pass the authenticated cosigned checkpoint to
+`tree.tlog_proof`. The recipient calls `Checkpoint::verify_witnessed` on `proof_note(proof)?` before verifying inclusion.
 
 ## Format and cost
 
@@ -210,6 +272,7 @@ leaf and root of the test journal.
 | [Checkpoint](https://c2sp.org/tlog-checkpoint) | Signed note up to 128 KiB, no extension lines. Origin and witness names up to 255 UTF-8 bytes |
 | [vkey](https://c2sp.org/signed-note) | `name+keyid+base64(type ‖ key)`; log types 0x01 (Ed25519) and 0x06 (ML-DSA-44), witness types 0x04 and 0x06. Trust files up to 64 KiB |
 | [Detached proof](https://c2sp.org/tlog-proof) | C2SP v1, up to 136 KiB. Index equals sequence minus one. A journal proof's `extra` line holds up to 72 field digests; it is used only after it hashes to the proven leaf |
+| [Witness request](https://c2sp.org/tlog-witness) | C2SP `add-checkpoint` body, up to 132 KiB and 63 proof hashes. The answer is one signature line, about 3.3 KB |
 | Consistency path | `prove consistency` emits a JSON array of lowercase hex digests. CLI limit of 8 KiB |
 
 At one million records, an inclusion path needs at most 20 hashes (640 raw
@@ -224,4 +287,5 @@ A field leaf costs about 1.5 SHA-256 blocks per field. Measured with
 `cargo run --release --example throughput --features transparency` on a
 laptop, a journal of byte-body records opens with its tree at about 890 000
 records per second, one of seven-member JSON objects at about 580 000.
-Without the feature no tree is built.
+Without the feature no tree is built. A witness cosigns in about 9 ms, of which
+8 ms is the durable save, whatever the size of the log.

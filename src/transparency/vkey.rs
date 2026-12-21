@@ -233,6 +233,7 @@ fn ml_dsa_key(bytes: &[u8; ML_DSA_KEY_BYTES]) -> Key {
 }
 
 /// The two vkeys of a log signed with `key` under `origin`: ML-DSA-44 first, then Ed25519.
+/// The first is also the vkey of a [`Witness`](super::Witness) with that name and key.
 ///
 /// Pin the ML-DSA-44 vkey. Pin the Ed25519 one only where a verifier cannot check
 /// ML-DSA-44, and remove it there as soon as it can: a verifier that still trusts Ed25519
@@ -241,21 +242,21 @@ fn ml_dsa_key(bytes: &[u8; ML_DSA_KEY_BYTES]) -> Key {
 /// # Errors
 /// Rejects an origin that is empty, over 255 bytes, or contains spaces, `+` or controls.
 pub fn log_vkeys(origin: &str, key: &SigningKey) -> Result<[Vkey; 2]> {
-    let signer = LogSigner::new(origin, key.clone())?;
+    let signer = Signer::new(origin, key.clone())?;
     Ok(signer.vkeys())
 }
 
-/// The keys a publisher signs a log's checkpoints with.
-pub(super) struct LogSigner {
-    origin: String,
+/// The keys one secret gives a named signer: a log's publisher, or a witness (ML-DSA-44 only).
+pub(super) struct Signer {
+    name: String,
     ed25519: SigningKey,
     ml_dsa: Box<ml_dsa::SigningKey<MlDsa44>>,
     vkeys: [Vkey; 2],
 }
 
-impl LogSigner {
-    pub(super) fn new(origin: &str, ed25519: SigningKey) -> Result<Self> {
-        check_name(origin)?;
+impl Signer {
+    pub(super) fn new(name: &str, ed25519: SigningKey) -> Result<Self> {
+        check_name(name)?;
         // A quantum adversary that recovers the Ed25519 scalar from the public key learns
         // SHA-512 of the secret's output, not the secret, so it cannot derive this seed.
         let mut seed: [u8; 32] = Sha256::new()
@@ -267,19 +268,19 @@ impl LogSigner {
         seed.fill(0);
         let encoded: [u8; ML_DSA_KEY_BYTES] = ml_dsa.verifying_key().encode().into();
         let vkeys = [
-            Vkey::new(origin, ML_DSA_44, ml_dsa_key(&encoded))?,
-            Vkey::ed25519_log(origin, ed25519.public_key())?,
+            Vkey::new(name, ML_DSA_44, ml_dsa_key(&encoded))?,
+            Vkey::ed25519_log(name, ed25519.public_key())?,
         ];
         Ok(Self {
-            origin: origin.to_owned(),
+            name: name.to_owned(),
             ed25519,
             ml_dsa,
             vkeys,
         })
     }
 
-    pub(super) fn origin(&self) -> &str {
-        &self.origin
+    pub(super) fn name(&self) -> &str {
+        &self.name
     }
 
     pub(super) fn vkeys(&self) -> [Vkey; 2] {
@@ -288,29 +289,40 @@ impl LogSigner {
 
     /// The two signature lines for a note text, Ed25519 then ML-DSA-44.
     pub(super) fn sign(&self, text: &str, size: u64, root: Digest, time: u64) -> Result<String> {
-        let [pq, classical] = &self.vkeys;
-        let mut ed = classical.id.to_vec();
+        let mut ed = self.vkeys[1].id.to_vec();
         ed.extend_from_slice(self.ed25519.signed(text.as_bytes()).as_bytes());
-        let message = cosigned_subtree(&self.origin, time, &self.origin, size, root);
+        let cosignature = self.cosign(&self.name, size, root, time)?;
+        Ok(format!(
+            "— {} {}\n{cosignature}",
+            self.name,
+            BASE64.encode(ed)
+        ))
+    }
+
+    /// One ML-DSA-44 checkpoint cosignature line by this key and name over a checkpoint of
+    /// `origin`: the log's own under its origin, or a witness's under the witness's name.
+    pub(super) fn cosign(
+        &self,
+        origin: &str,
+        size: u64,
+        root: Digest,
+        time: u64,
+    ) -> Result<String> {
+        let message = cosigned_subtree(&self.name, time, origin, size, root);
         let signature = self
             .ml_dsa
             .try_sign(&message)
             .map_err(|_| Error::Invalid("ML-DSA-44 signing failed"))?;
-        let mut ml = pq.id.to_vec();
-        ml.extend_from_slice(&time.to_be_bytes());
-        ml.extend_from_slice(&signature.encode());
-        Ok(format!(
-            "— {o} {}\n— {o} {}\n",
-            BASE64.encode(ed),
-            BASE64.encode(ml),
-            o = self.origin
-        ))
+        let mut line = self.vkeys[0].id.to_vec();
+        line.extend_from_slice(&time.to_be_bytes());
+        line.extend_from_slice(&signature.encode());
+        Ok(format!("— {} {}\n", self.name, BASE64.encode(line)))
     }
 }
 
-impl fmt::Debug for LogSigner {
+impl fmt::Debug for Signer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "LogSigner({}, {:?})", self.origin, self.vkeys[0])
+        write!(f, "Signer({}, {:?})", self.name, self.vkeys[0])
     }
 }
 
@@ -428,7 +440,7 @@ pub(super) mod tests {
     #[test]
     fn derived_key_is_stable_and_private() {
         let key = SigningKey::from_bytes(&[7; 32]);
-        let signer = LogSigner::new("log.example", key.clone()).unwrap();
+        let signer = Signer::new("log.example", key.clone()).unwrap();
         assert_eq!(signer.vkeys(), log_vkeys("log.example", &key).unwrap());
         let debug = format!("{signer:?}");
         assert!(!debug.contains(&key.to_hex()), "{debug}");

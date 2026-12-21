@@ -1,5 +1,5 @@
 +++
-title = "Record format, version 1"
+title = "Audit log record format, version 1"
 description = "Check canonical JSON Lines, SHA-256 links, signatures and object-store segments against the factlog test vectors."
 weight = 100
 [extra]
@@ -187,4 +187,4 @@ lists each record's [fields](@/docs/transparency.md#format-and-cost), their dige
 leaves, and the tree root; `checkpoint.note` and `checkpoint.vkeys` are a checkpoint of
 `intact.jsonl` with its two vkeys; `record-3.tlog-proof` is a detached proof with its field
 list; `checkpoint.witnessed` and `witness.vkeys` hold cosignatures written by an
-independent implementation.
+independent implementation, `checkpoint.cosigned` and `cosigner.vkey` one by a factlog witness.

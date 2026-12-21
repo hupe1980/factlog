@@ -1,5 +1,5 @@
 +++
-title = "Object storage and writer failover"
+title = "Audit log on S3 with writer failover"
 description = "Use conditional writes for single-writer failover on object storage. Merge journal segments to reduce reads during takeover."
 weight = 70
 [extra]
@@ -12,7 +12,7 @@ Choose object storage when another instance should take over after a writer
 fails. Each append requires a conditional write to the store.
 
 ```sh
-cargo add factlog@0.6 --features object-store
+cargo add factlog --features object-store
 cargo add object_store@0.14 --features aws   # or gcp, azure, fs
 ```
 

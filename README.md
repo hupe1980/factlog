@@ -20,10 +20,10 @@ changes, including a missing tail.
 Use Rust 1.89 or newer. The default file backend needs no feature flags.
 
 ```sh
-cargo install factlog --version 0.7.0 --locked
+cargo install factlog --locked
 cargo new first-journal
 cd first-journal
-cargo add factlog@0.6
+cargo add factlog
 ```
 
 Replace `src/main.rs` with the following code.
@@ -82,16 +82,9 @@ without leading or trailing whitespace.
 
 With [Raft](https://hupe1980.github.io/factlog/docs/raft/), use
 `append_if_head(expected, fact)` when the decision depends on what you read. Only one
-nonempty append can extend that head. Success means a majority committed and the writer
-applied it. After a timeout, a proposal can still commit. Retry with the
-original expected head and check committed records for your operation ID.
-Use `confirm_leadership(timeout)` for a fresh quorum check and
-`leadership_lost(term)` to stop work. Supply an authenticated, encrypted transport.
-
-A three-voter group tolerates one unavailable voter while the other two can
-communicate. Use a separate directory per node and upgrade all members together.
-[Check recovery capacity](https://hupe1980.github.io/factlog/docs/raft/#monitor-recovery-capacity)
-before the full journal approaches the 1 GiB snapshot message limit.
+nonempty append can extend that head. After a timeout the outcome is unknown:
+[retry with the same head](https://hupe1980.github.io/factlog/docs/raft/#retry-after-a-timeout).
+Three voters tolerate the loss of one. You supply an authenticated, encrypted transport.
 
 On an [object store](https://hupe1980.github.io/factlog/docs/object-store/),
 schedule `merge().await` between batches to reduce the cost of future opens.
@@ -122,8 +115,8 @@ log's pinned verifier key. If their copy differs from the logged record, the
 check names the changed fields.
 
 ```sh
-cargo install factlog --version 0.7.0 --locked --features transparency
-factlog vkey log.example < checkpoint.key | head -n 1 > log.vkey   # publish this
+cargo install factlog --locked --features transparency
+factlog vkey log.example < checkpoint.key > log.vkey   # publish this
 factlog verify-proof log.vkey 3 three.jsonl three.tlog-proof
 # factlog: record differs from the logged one at /time, /json/amount
 ```
@@ -133,26 +126,42 @@ origin, in the [C2SP](https://c2sp.org/tlog-cosignature) formats other
 transparency tools read. Pin the ML-DSA-44 key; keep the Ed25519 key only where a
 verifier cannot check ML-DSA-44 yet.
 [Issue a proof and check log growth](https://hupe1980.github.io/factlog/docs/transparency/).
-Keep the publisher directory outside journal backups. Independent witnesses
-can cosign checkpoints to help detect conflicting views.
+Keep the publisher directory outside journal backups.
 
 For an [existing append-only log](https://hupe1980.github.io/factlog/docs/transparency/#external-trees),
 append each entry to `Tree` and call `publisher.checkpoint(&tree)`.
 Verify the exact bytes with `verify_leaf` or `verify_leaf_proof` on an
 authenticated checkpoint.
 
+## Witness a log
+
+A key holder can sign two histories. An independent witness cosigns a checkpoint
+only if it extends the last one it cosigned:
+
+```sh
+factlog prove extension journal 0 log.vkey log.note > request             # the log asks
+factlog cosign w1.example log.vkey w1-state request --init < w1.key > w1.sig  # the witness
+cat log.note w1.sig > witnessed.note
+factlog verify-checkpoint log.vkey witnessed.note --quorum 1 w1.vkey --max-age 86400
+```
+
+In Rust, use `Tree::witness_request`, `Witness::cosign` and `Checkpoint::verify_witnessed`.
+The request is a [C2SP](https://c2sp.org/tlog-witness) message that public witnesses
+accept too.
+[Run a witness](https://hupe1980.github.io/factlog/docs/transparency/#how-do-i-detect-conflicting-views).
+
 ## Status
 
-Experimental (0.7). The record format is fixed by the test vectors in `vectors/`; any
+Experimental. The record format is fixed by the test vectors in `vectors/`; any
 change to it is a new major version with new vectors.
 
 - **Tested:** every [guarantee](https://hupe1980.github.io/factlog/docs/guarantees/) has a
   test that fails without it: property tests, 10 000 seeded failover simulations, drills on
-  two object stores and a Raft cluster, and checkpoints and cosignatures cross-checked
-  with an independent Go implementation.
-- **Not yet:** no external audit and no formal verification. Record signatures inside the
-  journal are Ed25519 only; only checkpoints are also post-quantum (ML-DSA-44, by an
-  unaudited 0.1 crate). C2SP tlog-proof is a draft.
+  two object stores and a Raft cluster, and checkpoints, cosignatures and witness requests
+  cross-checked with an independent Go implementation in CI.
+- **Limits:** no external audit and no formal verification. Record signatures are
+  Ed25519 only; checkpoints add ML-DSA-44 from an unaudited crate. The C2SP tlog-proof
+  format is a draft.
 
 ## Run the examples and tests
 

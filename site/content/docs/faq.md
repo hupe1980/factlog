@@ -2,6 +2,8 @@
 title = "Rust audit log FAQ"
 description = "When to use factlog, how to verify backups, what signatures prove and how to combine a Rust audit log with a database or message broker."
 weight = 120
+[extra]
+faq = true
 +++
 
 ## When should I use factlog?
@@ -21,6 +23,11 @@ recompute the links or remove a suffix. Keep a head outside the writer and
 
 Yes. Use [transparency proofs](@/docs/transparency.md) and a signed checkpoint.
 The disclosed line still contains its full body and metadata.
+
+## Can the log's operator show different histories to different people?
+
+Not to readers who require [witnesses](@/docs/transparency.md#how-do-i-detect-conflicting-views):
+a witness cosigns only checkpoints that extend the last one it cosigned.
 
 ## Can a proof show which field of a record was changed?
 
