@@ -1,6 +1,6 @@
 +++
-title = "Audit log record format, version 1"
-description = "Check canonical JSON Lines, SHA-256 links, signatures and object-store segments against the factlog test vectors."
+title = "Audit log file format: hash-chained JSON Lines"
+description = "Format version 1, byte for byte. Check canonical JSON Lines, SHA-256 links, signatures and object-store segments against the factlog test vectors."
 weight = 100
 [extra]
 nav = "Record format"
@@ -9,13 +9,17 @@ nav = "Record format"
 This page fixes the bytes of a factlog journal, so that anyone can write a checker
 without reading factlog's code. The [test vectors](https://github.com/hupe1980/factlog/tree/main/vectors)
 are part of this specification; where they and this text disagree, that is a bug to
-report. A change to anything below is a new format version and a new major version of
-the crate.
+report.
+
+**Stability:** a change to the bytes or meaning of an existing record is a new format
+version and a new major version of the crate. A new reserved kind is a new minor version;
+a reader that does not know it refuses the journal.
 
 ## The journal file
 
 A journal is one file, `journal.jsonl`, in UTF-8: records, one per line, each terminated
-by a single `\n` (0x0A). There is no header and no trailer.
+by a single `\n` (0x0A). There is no header and no trailer. Only a
+[pruned journal](#pruned-journals) starts with another line, its base.
 
 Bytes after the last `\n` are an **unfinished append** (a crash mid-write), not a record.
 Readers ignore them and should report how many there were; a writer removes them before
@@ -36,7 +40,7 @@ whitespace between tokens:
 | Member | Rule |
 |---|---|
 | `v` | The format version: `1`. |
-| `seq` | 1 for the first line, then each line one more. A decimal integer without sign or leading zeros, at most 2⁶⁴−1. |
+| `seq` | 1 for the first record, then each record one more. A decimal integer without sign or leading zeros, at most 2⁶⁴−1. |
 | `term` | The writer session, a decimal integer ≥ 1, never lower than the previous record's. A file writer uses one more than the last record's term; an object-store writer `max(last term + 1, claimed segment)`; a Raft group the Raft term of the entry. |
 | `time` | When the record was appended, by the writer's clock: `YYYY-MM-DDTHH:MM:SS.mmmZ` (UTC, exactly 24 characters), a valid date from 1970 to 9999, seconds 00–59. Time is information, not an order: it may go backwards. |
 | `kind` | 1 to 128 bytes of `A-Z a-z 0-9 . _ : / -`. Kinds starting with `factlog.` are reserved (below). |
@@ -86,9 +90,9 @@ head published earlier, a journal is:
 
 ## Reserved kinds
 
-`factlog.delivered`, `factlog.abandoned` and `factlog.signed` are the only valid kinds
-starting with `factlog.`; any other is broken. Reserved records have a `json` body and
-no `owes`.
+`factlog.delivered`, `factlog.abandoned`, `factlog.signed` and `factlog.pruned` are the
+only valid kinds starting with `factlog.`; any other is broken. Reserved records have a
+`json` body and no `owes`.
 
 ### Owed deliveries
 
@@ -128,6 +132,42 @@ one:
 The test key of the vectors is 32 bytes of `0x42`; its public key is in
 [`vectors/signed.pub`](https://github.com/hupe1980/factlog/blob/main/vectors/signed.pub). Never use it for anything else.
 
+### Pruned journals
+
+A writer may drop the records up to a sequence *N*. The first line of the journal is then
+a **base** that stands for them:
+
+```text
+{"v":1,"base":<N>,"digest":"<digest>","term":<term>,"tree":["<root>",…],"owed":[{"seq":<seq>,"to":"<to>","kind":"<kind>","id":"<identity>"},…],"state":"<base64>"}
+```
+
+| Member | Rule |
+|---|---|
+| `base` | *N*, the last dropped record, at least 1. |
+| `digest`, `term` | That record's digest and term. The next line is record *N*+1, and its `prev` is this digest. |
+| `tree` | The roots of the complete subtrees of the [Merkle tree](@/docs/transparency.md#format-and-cost) of records 1 to *N*, largest first: one for each 1 bit of *N*. |
+| `owed` | The deliveries owed after record *N*, ordered by `seq`, then `to`, each with its identity. |
+| `state` | Bytes of the writer's choice, at most 8 MiB decoded: its state after record *N*. |
+
+A record further on **confirms** the base. Its body names *N* and the SHA-256 of the whole
+base line, including its `\n`:
+
+```text
+{…,"kind":"factlog.pruned","prev":"…","json":{"seq":<N>,"base":"<sha256>"}}
+```
+
+- Like a record, a base has exactly one valid encoding and at most 16 MiB.
+- `seq` in a `factlog.pruned` record is at least 1 and below the record's own sequence.
+- A journal that starts with a base is broken unless a `factlog.pruned` record in the
+  accepted part names both its *N* and its digest. With trusted keys that record must be
+  covered by a trusted signature. A checker reports the first kept record.
+- A base anywhere but in the first line is broken. A `factlog.pruned` record in a journal
+  that still holds the records it names changes nothing: a crash came before the rewrite.
+- A head published before *N* can be neither confirmed nor refuted.
+
+A reader learns from the base what it would have learned from the dropped records, and
+trusts it exactly as far as the record that confirms it.
+
 ### Message signatures
 
 `SigningKey::sign(context, message)` signs, with pure Ed25519, the 16 bytes
@@ -145,6 +185,7 @@ These files live in the same directory. They are not part of the chain.
 | `LOCK` | Locked by the one writer. Empty. |
 | `snapshots/<seq, 20 digits>.snap` | `{"v":1,"seq":<seq>,"digest":"<record digest at seq>","state":"<sha256 of state>"}` and `\n`, then the state bytes. A signing writer adds `,"key":"…","sig":"…"` after `state`, signing `factlog/v1/snapshot\n`, the sequence (8 bytes big-endian), the head digest and the state digest. Valid only if the journal holds that digest at `seq`. |
 | `spool/<reference>` | 32 bytes of random salt, then the entry. The reference is the SHA-256 of the whole file, as 64 lowercase hex digits. Deleted on erase. |
+| `base.next` | A base about to become the first line. The next writer finishes or removes it. |
 | `*/.tmp-*` | Writes in progress; removed by the next writer. |
 
 ## Object stores
@@ -154,15 +195,25 @@ An object journal keeps the same lines in numbered **segments**,
 
 - A segment holds zero or more complete records, ends with `\n` (or is empty), and is at
   most 64 MiB. It is written once, create-only (`If-None-Match: *`), and never changed.
-- The journal is the concatenation of the segments in number order; every rule above
-  applies to it. Numbers are contiguous from 1: a missing number is broken.
+- The journal is the concatenation of the segments in number order, after the base if
+  there is one; every rule above applies to it. Numbers are contiguous from 1: a missing
+  number is broken.
 - An empty segment is a writer's **claim**: a writer that opens the journal writes one at
   the next number, so no older writer can write after it.
 - A **chunk**, `<prefix>/chunks/<first, 20 digits>-<last, 20 digits>.jsonl`, holds the
-  concatenation of segments first..last (at most 256 MiB), written once, create-only. It
-  is a copy for faster reading; segments are never deleted. A reader may take, at each next
-  segment number, the longest chunk starting there, and read segments where no chunk
-  does; either way the chain must verify across what it reads.
+  concatenation of segments first..last (at most 64 MiB; a reader ignores a longer one),
+  written once, create-only. It is a copy for faster reading and may disappear when a
+  longer one replaces it. A reader may take any chunks that do not overlap and read
+  segments where no chunk does; either way the chain must verify across what it reads.
+- A **base object**,
+  `<prefix>/bases/<last>-<N>-<term>-<sha256>.jsonl` (three numbers of 20 digits, then the
+  digest of its first line), holds the base for record *N* and every kept record up to the
+  end of segment `last`. It takes the place of segments 1 to `last`. The `factlog.pruned`
+  record that confirms it has the term in the name. Of several confirmed bases the one with
+  the highest *N* counts.
+- After a prune, segments 1 to `last` are overwritten with empty objects. They are never
+  deleted: a delayed create must not reuse their numbers. An empty object with the same
+  name ending in `.swept` says that this is done.
 - A signature record is the last record of its segment or chunk; records after the last
   signature within one segment or chunk are broken.
 - Snapshots (`<prefix>/snapshots/…`) and spool entries (`<prefix>/spool/…`) have the same
@@ -178,8 +229,8 @@ consensus state; it is not part of the format.
 ## Test vectors
 
 [`vectors/MANIFEST`](https://github.com/hupe1980/factlog/blob/main/vectors/MANIFEST) lists every journal file and what a checker must say about it (its header describes the others):
-intact journals with their heads, unfinished appends, and one file per way a journal can
-break. [`vectors/intact.heads`](https://github.com/hupe1980/factlog/blob/main/vectors/intact.heads) lists the head after each record of
+intact journals with their heads, a pruned journal, unfinished appends, and one file per
+way a journal can break. [`vectors/intact.heads`](https://github.com/hupe1980/factlog/blob/main/vectors/intact.heads) lists the head after each record of
 `intact.jsonl`. A conforming checker agrees with every line of both.
 
 The transparency vectors fix the proof formats: [`vectors/intact.leaves`](https://github.com/hupe1980/factlog/blob/main/vectors/intact.leaves)

@@ -1,6 +1,6 @@
 +++
-title = "Read and write a file journal"
-description = "Append batches, replay records, restore snapshots and verify a journal from a file or a copy in memory."
+title = "Append, replay and prune a Rust audit log"
+description = "Append batches, replay records, restore snapshots, prune old records and verify a journal from a file or a copy in memory."
 weight = 30
 [extra]
 nav = "The journal"
@@ -35,7 +35,7 @@ println!("signed by {:?}", copy.signers());
 ```
 
 Without `spool`, the copy's spool finds no entry. A copy has no snapshots: fold it from
-the first record.
+the first record or, if it was [pruned](#prune), from the state in its place.
 
 ## Append
 
@@ -113,6 +113,37 @@ factlog keeps the newest two snapshots. It skips one whose state does not match 
 digest, or whose head is not a record of this journal. A snapshot is a cache: the
 journal stays the record, and deleting every snapshot only makes the next start slower.
 
+## Prune
+
+A journal that runs for years need not keep every record. `prune` drops the records up to a
+sequence and puts your state after them in their place:
+
+```rust
+if journal.size_bytes() > 1 << 30 {
+    let cut = journal.len() - 100_000;                    // keep the last 100 000 records
+    journal.prune(cut, &serde_json::to_vec(&state_at_cut)?)?;
+}
+```
+
+`state_at_cut` is your fold of the records up to `cut`, at most 8 MiB. Keep a larger state in
+a file of your own and its digest here. Afterwards `latest_snapshot` returns it until a later
+snapshot exists, so the start shown above needs no change.
+
+- **The chain goes on.** Kept records keep their bytes, and heads published at or after the
+  cut still check. The journal records the prune, and signs it when it signs: a journal
+  whose first records someone else cut away does not open.
+- **Nothing owed is lost.** While a record up to the cut owes a delivery, `prune` returns
+  `Error::Owing`.
+- **It is final.** `record(seq)` and `records_after(seq)` before the cut return
+  `Error::Pruned`. Archive a copy first if you must keep the records. Older heads can no
+  longer be checked, so prune no further than the heads and
+  [checkpoints](@/docs/transparency.md) your verifiers hold.
+- **A crash loses nothing.** It leaves the whole journal or the pruned one; the next writer
+  finishes the work.
+
+factlog never prunes by itself. Pruning copies the kept part of the file and needs free
+space for it.
+
 ## Crash safety
 
 - **An append is durable when it returns.** Not before: a crash mid-write is an append
@@ -132,8 +163,8 @@ every flush is `F_FULLFSYNC`; 200-byte bodies):
 |---|---|
 | single durable appends | ~250 |
 | batches of 100 | ~24 000 |
-| batches of 1 000 | ~200 000 |
-| open and verify, a directory or a copy's bytes | ~1 400 000 (610–650 MB/s) |
+| batches of 1 000 | ~220 000 |
+| open and verify, a directory or a copy's bytes | ~1 700 000 (740 MB/s) |
 
 Every append waits for the disk, so the batch size decides throughput. Opening reads the
 whole file and keeps 16 bytes per record in memory: tens of millions of records fit.
@@ -152,6 +183,7 @@ the pre-existing file in place. Restrict write access to the journal owner.
 |---|---|
 | Body | 8 MiB |
 | Line | 16 MiB |
+| State given to `prune` | 8 MiB |
 | Kind | 128 bytes |
 | Destinations per fact | 16, each up to 64 bytes |
 | Files | owner-only on Unix (`0700` directories, `0600` files) |

@@ -6,17 +6,28 @@ weight = 120
 faq = true
 +++
 
+## What is a tamper-evident audit log?
+
+A log in which a changed, inserted or removed record can be detected. factlog links each
+record to the previous one by its SHA-256 digest. Compared with a digest saved elsewhere,
+the log also reveals a missing end or a complete rewrite.
+
 ## When should I use factlog?
 
-Use factlog when you need to reconstruct decisions and verify their history
-independently. The Rust library embeds in your service. Choose a file, an
-object-store prefix or a Raft group.
+Use factlog when a Rust service must reconstruct its decisions and others must verify them
+independently. It embeds as a library and stores to a file, an object-store prefix or a
+Raft group.
+
+## Is factlog ready for production?
+
+It is experimental: no external audit, and the API can change before 1.0. The
+[guarantees](@/docs/guarantees.md) name the test behind each promise and the limits.
 
 ## Can I detect a rewritten journal?
 
-A broken link exposes a changed record. Someone with write access could
-recompute the links or remove a suffix. Keep a head outside the writer and
-[verify it](@/docs/cli.md) to detect changes through that record. Use
+Yes, if you keep a head elsewhere. A broken link exposes a changed record, but someone with write access can
+recompute the links or remove the end. [Verify](@/docs/cli.md) against a head saved outside
+the writer to detect both. Use
 [signatures](@/docs/signing.md) to authenticate the writer.
 
 ## Can I prove one record without sharing the others?
@@ -51,9 +62,14 @@ and stores the entries. factlog signs the tree and checks inclusion proofs.
 Yes. Save the head at the backup boundary. Use `--exact-head` on the backup
 and `--head` on the live journal to allow later appends.
 
+## Does the journal grow forever?
+
+Only if you let it. [`prune`](@/docs/journal.md#prune) drops the records up to a sequence
+and keeps your state in their place, on every backend. The rest still verifies.
+
 ## Can I query the journal like a database?
 
-The journal supports ordered replay and lookup by sequence. For ad hoc
+No. The journal supports ordered replay and lookup by sequence. For ad hoc
 queries, apply the records to a database and save your last applied head.
 
 ## Can I publish to a message broker?
@@ -64,12 +80,12 @@ should deduplicate retries by delivery ID.
 
 ## Can several writers append at once?
 
-Each journal has one active writer. Route concurrent requests to it or use
+No. Each journal has one active writer. Route concurrent requests to it or use
 separate journals when the histories can be ordered independently.
 
 ## Can I delete personal data?
 
-Keep it in the [spool](@/docs/personal-data.md) and store only a salted
+Yes, if it never entered a record. Keep it in the [spool](@/docs/personal-data.md) and store only a salted
 reference in the journal. Removing the spool entry preserves the chain.
 Account for backups and other copies separately.
 
@@ -79,8 +95,7 @@ Standard tools can inspect each record and hash its exact stored bytes.
 Full verification reads the history in order. Enable `transparency` for compact
 Merkle inclusion proofs over those same lines.
 
-## Which versions are supported?
+## Which platforms and Rust versions are supported?
 
-Use Rust 1.89 or newer on Linux, macOS or Windows. factlog creates owner-only
-files on Unix. The [version 1 format](@/docs/format.md) is fixed by test vectors.
-A format change requires a new major version of the crate.
+Rust 1.89 or newer on Linux, macOS and Windows. Files are owner-only on Unix.
+Test vectors fix the [record format](@/docs/format.md).

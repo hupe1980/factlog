@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.9.0 (2026-12-29)
+
+A journal can now be shortened, on every backend, and no Raft message grows with it.
+
+### Upgrade
+
+- **Format:** a pruned journal starts with a base line and holds a `factlog.pruned` record
+  (new `vectors/pruned*.jsonl`). Journals that were never pruned are unchanged. Readers
+  before 0.9 refuse a journal once it was pruned: upgrade verifiers first.
+- **Raft:** stop the whole group, upgrade every node, start it again. Node directories of
+  0.8 open as they are; those of 0.4.1 and older no longer do.
+- `RaftJournal::snapshot_size` and `SnapshotSize` are gone: recovery has no size limit. Use
+  `size_bytes`. Transports need room for `raft::MAX_MESSAGE_BYTES` (32 MiB).
+- `ObjectOptions::merge_every` is gone: call `merge` when `unmerged_segments` grows.
+  `MAX_CHUNK_BYTES` is 64 MiB (was 256); longer chunks are ignored and can be deleted.
+- An object journal no longer returns `Error::Poisoned`. `Error::Store` from a write means
+  that nothing was written; `Error::InDoubt` that it is unknown: call `refresh`.
+- Transparency: unusable keys, quorums and positions are `Error::Argument` instead of
+  `Error::Invalid`. The CLI exits 2 for them, and for a witness request from another size.
+- Two pinned witnesses must not share a key.
+
+### Added
+
+- `prune(seq, state)` on `Journal`, `ObjectJournal` and `RaftJournal` drops the records up
+  to `seq` and keeps your state in their place. The chain goes on, the prune is recorded
+  and signed, and nothing that is still owed can be dropped. `pruned` and `size_bytes` tell
+  where a journal starts and how long it is.
+- Raft recovery sends the journal in 4 MiB chunks and backlogs in several messages, resumes
+  after a lost one and has no size limit.
+- `ObjectJournal::refresh` lets a reader follow the journal and a writer settle an unknown
+  outcome without reopening.
+- `ObjectRecords` implements `Stream` and reads ahead. `ObjectJournal::record` needs one
+  small range request.
+- `Checkpoint::check_age` refuses a quorum that is too old or from the future.
+- `factlog verify` tells how far a journal was pruned: a note, and `pruned_head` with
+  `--json`.
+
+### Changed
+
+- A Raft append takes about 5 ms instead of 9 on the same laptop: a node syncs once per
+  append, not twice.
+- A returning Raft voter asks before it stands for election and no longer deposes a working
+  leader.
+- `ObjectJournal::merge` also merges small chunks, so any schedule ends with few objects.
+
+### Fixed
+
+- A Raft node whose log could not be purged, for example on a full disk, lost sight of
+  its entries and could skip them. It keeps them now, and a missing entry stops the node.
+- An object journal could report a write as failed that a late request still completed.
+- A store client that repeats a create and is refused by its own object no longer deposes the
+  writer.
+- `--max-age` accepted a cosignature from the future, and one witness key under two names
+  counted twice.
+- A witness whose clock went back signed a time before its last one.
+- A crash while a publisher or witness directory was created left one that neither opened nor
+  could be created.
+- Erasing a spool entry again after a failed erase makes the erasure durable.
+
 ## 0.8.0 (2026-12-21)
 
 ### Upgrade

@@ -17,7 +17,8 @@ regenerates the vectors; a diff there is a format change.
 
 - factlog knows no domain and no stack: no profile, platform or product names in code,
   docs or tests.
-- Never weaken the chain: a format change is a new major version with new test vectors.
+- Never weaken the chain: a change to existing records is a new major version, a new reserved
+  kind that older readers refuse a new minor version. Both need new test vectors.
 - No replication protocol of our own: object store or openraft only.
 - Bytes that name a person never go into a record; only their digest does.
 - `#![forbid(unsafe_code)]`; no `unwrap` or `expect` outside tests (clippy denies them).

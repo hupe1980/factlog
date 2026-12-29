@@ -38,6 +38,8 @@
 //!   unfinished final line on recovery. A timed-out Raft proposal can still commit.
 //! - **Snapshots** bound the replay: [`Journal::snapshot`], [`Journal::latest_snapshot`],
 //!   [`Journal::records_after`].
+//! - **Pruning** bounds the journal: [`Journal::prune`] drops old records and keeps your
+//!   state in their place; the rest verifies as before.
 //! - **Owed deliveries.** [`Fact::owe`] stores what a decision owes in its own record;
 //!   [`Journal::owed`] and [`Journal::settle`] make the journal a transactional outbox.
 //! - **Signing.** [`OpenOptions::sign_with`] signs every append with Ed25519; readers that
@@ -61,8 +63,10 @@
 
 #![forbid(unsafe_code)]
 
+mod base;
 mod digest;
 mod error;
+mod fields;
 mod fsutil;
 mod head;
 mod journal;
@@ -106,8 +110,8 @@ pub const MAX_OWES: usize = 16;
 /// The longest destination, in bytes.
 pub const MAX_DESTINATION_BYTES: usize = 64;
 
-/// The largest chunk an object journal merges segments into, in bytes (256 MiB).
-pub const MAX_CHUNK_BYTES: usize = 256 << 20;
+/// The largest chunk an object journal merges segments into, in bytes (64 MiB).
+pub const MAX_CHUNK_BYTES: usize = 64 << 20;
 
 /// The longest kind, in bytes.
 pub const MAX_KIND_BYTES: usize = 128;

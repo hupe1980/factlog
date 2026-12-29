@@ -10,8 +10,8 @@
 //! you hand what arrives to [`RaftJournal::handle`]. [`LocalNetwork`] connects nodes in one
 //! process.
 //!
-//! Upgrade every voter and learner together before writing. Older nodes cannot
-//! decode the new batch encoding. The journal record format stays the same.
+//! Stop the whole group to upgrade it: nodes of different minor versions do not understand
+//! each other's messages.
 //!
 //! Use [`RaftJournal::append_if_head`] for decisions based on a specific head.
 //! [`RaftJournal::confirm_leadership`] asks a quorum for the current term and
@@ -20,7 +20,8 @@
 //! Apply the records to your own state with [`RaftJournal::follow`], store that state with
 //! [`RaftJournal::snapshot`] so a restart replays only what follows, wait out a restart with
 //! [`RaftJournal::catch_up`], watch the group with [`RaftJournal::status`], and replace a
-//! voter with [`RaftJournal::set_voters`].
+//! voter with [`RaftJournal::set_voters`]. [`RaftJournal::prune`] drops old records on every
+//! node.
 //!
 //! ```
 //! # #[tokio::main(flavor = "multi_thread")]
@@ -63,6 +64,7 @@ mod local;
 mod replay;
 mod status;
 mod store;
+mod transfer;
 mod wire;
 
 use std::{
@@ -85,7 +87,7 @@ use serde::{Deserialize, Serialize};
 pub use local::{LocalNetwork, LocalTransport};
 pub use replay::Replay;
 pub use status::{Peer, Role, Status};
-pub use wire::{MAX_MESSAGE_BYTES, SnapshotSize, Transport};
+pub use wire::{MAX_MESSAGE_BYTES, Transport};
 
 use crate::{Error, Fact, Head, Outcome, Owed, PublicKey, Record, SigningKey, Snapshot, ledger};
 use store::{LogStore, StateMachine};
@@ -108,23 +110,47 @@ pub struct Batch {
     payload: Payload,
 }
 
-// Distinct keys prevent older nodes from ignoring new preconditions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Payload {
     Entries(Vec<WireFact>),
     Settlements(Vec<ledger::Settlement>),
-    // Only historical logs used this key and stored outcomes without IDs.
-    Facts(Vec<WireFact>),
+    Prune { seq: u64, state: String },
+}
+
+impl Batch {
+    /// At least the bytes this batch takes in the log and in a message.
+    fn encoded_len(&self) -> usize {
+        // Kinds, destinations, digests and base64 need no JSON escapes.
+        let payload: usize = match &self.payload {
+            Payload::Entries(facts) => facts
+                .iter()
+                .map(|f| {
+                    let owes: usize = f.owes.iter().map(|to| to.len() + 3).sum();
+                    f.kind.len() + f.body.len() + owes + 64
+                })
+                .sum(),
+            Payload::Settlements(items) => items.len() * (crate::MAX_DESTINATION_BYTES + 160),
+            Payload::Prune { state, .. } => state.len() + 64,
+        };
+        payload + 512
+    }
+}
+
+fn decode(base64: &str) -> Result<Vec<u8>, Error> {
+    BASE64
+        .decode(base64)
+        .map_err(|e| Error::Rejected(format!("not base64: {e}")))
 }
 
 impl fmt::Display for Batch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let n = match &self.payload {
-            Payload::Entries(v) | Payload::Facts(v) => v.len(),
-            Payload::Settlements(v) => v.len(),
-        };
-        write!(f, "batch of {n} facts at {}", self.time_ms)
+        match &self.payload {
+            Payload::Entries(v) => write!(f, "{} facts", v.len())?,
+            Payload::Settlements(v) => write!(f, "{} settlements", v.len())?,
+            Payload::Prune { seq, .. } => write!(f, "a prune up to {seq}")?,
+        }
+        write!(f, " at {}", self.time_ms)
     }
 }
 
@@ -135,27 +161,21 @@ struct WireFact {
     json: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     owes: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    settles: Option<(u64, String)>,
 }
 
 impl WireFact {
     fn from_fact(fact: &Fact) -> WireFact {
-        let (kind, body, json, owes, settles) = fact.parts();
         WireFact {
-            kind: kind.to_owned(),
-            body: BASE64.encode(body),
-            json,
-            owes: owes.to_vec(),
-            settles: settles.cloned(),
+            kind: fact.kind().to_owned(),
+            body: BASE64.encode(fact.body()),
+            json: fact.json,
+            owes: fact.owes().to_vec(),
         }
     }
 
     fn into_fact(self) -> Result<Fact, Error> {
-        let body = BASE64
-            .decode(&self.body)
-            .map_err(|e| Error::Rejected(format!("body is not base64: {e}")))?;
-        Fact::from_parts(self.kind, body, self.json, self.owes, self.settles)
+        let body = decode(&self.body)?;
+        Fact::from_parts(self.kind, body, self.json, self.owes)
             .map_err(|err| Error::Rejected(err.to_string()))
     }
 }
@@ -263,6 +283,7 @@ pub struct RaftJournal {
     dir: PathBuf,
     raft: Raft<TypeConfig, StateMachine>,
     state: StateMachine,
+    incoming: transfer::Receiver,
     workers: tokio::sync::watch::Sender<()>,
     clock: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     lease: Duration,
@@ -337,6 +358,8 @@ impl RaftJournal {
             snapshot_policy: SnapshotPolicy::LogsSinceLast(options.snapshot_every),
             max_in_snapshot_log_to_keep: 0,
             backoff: Some(BACKOFF.into()),
+            // A node that was cut off asks before it raises the term.
+            enable_pre_vote: Some(true),
             ..Config::default()
         }
         .validate()
@@ -381,6 +404,7 @@ impl RaftJournal {
             raft,
             workers,
             state,
+            incoming: transfer::Receiver::default(),
             clock: options.clock,
             // openraft's leader lease: followers refuse to vote for a rival until it ends.
             lease: options.election.1,
@@ -674,7 +698,15 @@ impl RaftJournal {
         };
         let mut retried = false;
         loop {
-            let written = self.write(batch()).await?;
+            let batch = batch();
+            let size = batch.encoded_len();
+            if size > wire::MAX_BATCH_BYTES {
+                return Err(Error::TooLarge {
+                    size,
+                    limit: wire::MAX_BATCH_BYTES,
+                });
+            }
+            let written = self.write(batch).await?;
             let forward = match written {
                 Ok(Applied::Head(head)) => return Ok(head),
                 Ok(Applied::HeadChanged(actual)) => return Err(Error::HeadChanged { actual }),
@@ -763,30 +795,19 @@ impl RaftJournal {
         self.state.head()
     }
 
-    /// Capture this node's applied head and read the records after `seq` up
-    /// to that head. Later appends are excluded. Each step reads synchronously
-    /// without holding the state lock during decoding.
+    /// Reads the records after `seq` up to this node's head as it is now; later appends are
+    /// excluded. The records are read as you iterate, without holding up the node.
     ///
     /// Call [`catch_up`](Self::catch_up) first if you need a quorum barrier.
     /// Use [`follow`](Self::follow) to keep reading past the captured head.
     ///
     /// # Errors
     ///
-    /// [`Error::OutOfRange`] beyond the local head, [`Error::Io`] on a read
-    /// failure or [`Error::Broken`] if the journal changed. An item error
-    /// terminates the iterator.
-    pub fn replay_after(&self, seq: u64) -> Result<Replay, Error> {
+    /// [`Error::OutOfRange`] beyond the local head, [`Error::Pruned`] before the records
+    /// kept, [`Error::Io`] on a read failure or [`Error::Broken`] if the journal changed.
+    /// An item error ends the iterator.
+    pub fn records_after(&self, seq: u64) -> Result<Replay, Error> {
         Replay::capture(&self.state, seq)
-    }
-
-    /// Collect [`replay_after`](Self::replay_after) into memory. For long
-    /// histories, iterate the replay directly to bound memory use.
-    ///
-    /// # Errors
-    ///
-    /// As [`replay_after`](Self::replay_after).
-    pub fn records_after(&self, seq: u64) -> Result<Vec<Record>, Error> {
-        self.replay_after(seq)?.collect()
     }
 
     /// Reads record `seq` from this node's journal.
@@ -800,7 +821,11 @@ impl RaftJournal {
         if seq == 0 || seq > head {
             return Err(missing);
         }
-        self.replay_after(seq - 1)?.next().unwrap_or(Err(missing))
+        let pruned = self.pruned()?.seq;
+        if seq <= pruned {
+            return Err(Error::Pruned { seq: pruned });
+        }
+        self.records_after(seq - 1)?.next().unwrap_or(Err(missing))
     }
 
     /// Checks a head published earlier against this node's journal, as
@@ -813,16 +838,62 @@ impl RaftJournal {
         self.state.with_journal(|journal| journal.check(head))?
     }
 
-    /// Sample the bytes required for a full replication snapshot, without
-    /// reading records or triggering a snapshot. Check a leader's sample
-    /// against your transport limit with [`SnapshotSize::fits_in`].
+    /// This node's journal in bytes, without a scan: what a new or lagging node receives.
+    /// Watch it to decide when to [`prune`](Self::prune).
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] if the local state or its metadata is unavailable.
-    pub fn snapshot_size(&self) -> Result<SnapshotSize, Error> {
-        let vote = self.metrics(|m| m.vote);
-        Ok(self.state.snapshot_size(vote)?)
+    /// [`Error::Io`] when the node failed.
+    pub fn size_bytes(&self) -> Result<u64, Error> {
+        self.state.with_journal(crate::Journal::size_bytes)
+    }
+
+    /// The last record this node dropped by [`prune`](Self::prune).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] when the node failed.
+    pub fn pruned(&self) -> Result<Head, Error> {
+        self.state.with_journal(crate::Journal::pruned)
+    }
+
+    /// Drops the records up to `seq` on every node, once a majority committed the decision,
+    /// as [`Journal::prune`](crate::Journal::prune) does. `state` is your fold of them: it
+    /// travels with the decision, and on each node
+    /// [`latest_snapshot`](Self::latest_snapshot) returns it when the node has no later
+    /// snapshot of its own.
+    ///
+    /// A [`follow`](Self::follow) that has not read `seq` yet, on any node, then fails with
+    /// [`Error::Pruned`]: start again from [`latest_snapshot`](Self::latest_snapshot).
+    /// Prune up to a sequence every reader has passed to avoid that.
+    ///
+    /// ```no_run
+    /// # async fn demo(node: &factlog::raft::RaftJournal) -> Result<(), factlog::Error> {
+    /// // On the leader, once your state is folded to record 90 000:
+    /// if node.size_bytes()? > 1 << 30 {
+    ///     node.prune(90_000, b"the folded state").await?;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Owing`], [`Error::Pruned`], [`Error::OutOfRange`], [`Error::TooLarge`] as
+    /// for a file journal, else as [`append_all`](Self::append_all). Nothing is dropped then,
+    /// except after [`Error::TimedOut`], whose outcome is unknown: pruning again is safe.
+    pub async fn prune(&self, seq: u64, state: &[u8]) -> Result<Head, Error> {
+        if state.len() > crate::MAX_BODY_BYTES {
+            return Err(Error::TooLarge {
+                size: state.len(),
+                limit: crate::MAX_BODY_BYTES,
+            });
+        }
+        self.state.with_journal(|journal| journal.prunable(seq))??;
+        self.propose(None, || Payload::Prune {
+            seq,
+            state: BASE64.encode(state),
+        })
+        .await
     }
 
     /// Stores `state`, your fold of every record up to `seq`, as this node's snapshot; the
@@ -859,7 +930,8 @@ impl RaftJournal {
     /// sequence; after a restart, follow from there.
     ///
     /// The stream waits while `seq` is beyond this node's head, and ends after
-    /// [`shutdown`](Self::shutdown) once it has yielded everything, or after an error.
+    /// [`shutdown`](Self::shutdown) once it has yielded everything, or after an error:
+    /// [`Error::Pruned`] when the next record was dropped.
     ///
     /// ```no_run
     /// # async fn demo(node: &factlog::raft::RaftJournal) -> Result<(), factlog::Error> {
@@ -956,47 +1028,43 @@ impl RaftJournal {
     }
 
     /// Handles a message another node sent through its [`Transport`], and returns the
-    /// answer to send back. Malformed input gets an error answer.
-    /// Pass an owned `Vec<u8>` to avoid copying an incoming snapshot. A
-    /// borrowed byte slice also works. Authenticate and bound the message first.
-    pub async fn handle<'a>(
-        &self,
-        message: impl Into<std::borrow::Cow<'a, [u8]>> + Send,
-    ) -> Vec<u8> {
-        let message = message.into();
-        let response = match Request::decode(&message) {
+    /// answer to send back. Malformed input gets an error answer. Authenticate the sender
+    /// first, and refuse more than [`MAX_MESSAGE_BYTES`].
+    pub async fn handle(&self, message: impl AsRef<[u8]> + Send) -> Vec<u8> {
+        let response = match Request::decode(message.as_ref()) {
             Err(e) => Response::Error(e),
-            Ok(Request::Append(rpc)) => match self.raft.append_entries(rpc).await {
-                Ok(result) => Response::Append(result.into()),
-                Err(e) => Response::Error(e.to_string()),
-            },
-            Ok(Request::Vote(rpc)) => match self.raft.vote(rpc).await {
-                Ok(result) => Response::Vote(result),
-                Err(e) => Response::Error(e.to_string()),
-            },
-            Ok(Request::ReadIndex) => {
-                match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
-                    Ok(read) => Response::ReadIndex(read.index()),
-                    Err(e) => Response::Error(e.to_string()),
-                }
-            }
-            Ok(Request::Snapshot {
-                vote,
-                meta,
-                len,
-                head,
-            }) => {
-                let snapshot = openraft::alias::SnapshotOf::<TypeConfig, store::Image> {
-                    meta,
-                    snapshot: store::Image::received_message(message.into_owned(), len, head),
-                };
-                match self.raft.install_full_snapshot(vote, snapshot).await {
-                    Ok(result) => Response::Snapshot(result),
-                    Err(e) => Response::Error(e.to_string()),
-                }
-            }
+            Ok((request, chunk)) => self.answer(request, chunk).await,
         };
         wire::encode(&response)
+    }
+
+    async fn answer(&self, request: Request, chunk: &[u8]) -> Response {
+        let failed = |e: String| Response::Error(e);
+        match request {
+            Request::Append(rpc) => match self.raft.append_entries(rpc).await {
+                Ok(result) => Response::Append(result.into()),
+                Err(e) => failed(e.to_string()),
+            },
+            Request::Vote(rpc) => match self.raft.vote(rpc).await {
+                Ok(result) => Response::Vote(result),
+                Err(e) => failed(e.to_string()),
+            },
+            Request::PreVote(rpc) => match self.raft.pre_vote(rpc).await {
+                Ok(result) => Response::Vote(result),
+                Err(e) => failed(e.to_string()),
+            },
+            Request::ReadIndex => {
+                match self.raft.ensure_linearizable(ReadPolicy::ReadIndex).await {
+                    Ok(read) => Response::ReadIndex(read.index()),
+                    Err(e) => failed(e.to_string()),
+                }
+            }
+            Request::Snapshot { transfer, offset } => {
+                self.incoming
+                    .receive(&self.raft, &self.state, transfer, offset, chunk)
+                    .await
+            }
+        }
     }
 
     /// Stop the core and wait for its storage workers to release their handles.
@@ -1065,9 +1133,6 @@ fn _assert_send(node: &RaftJournal) -> impl Send + '_ {
     node.handle(b"")
 }
 
-#[allow(dead_code)]
-type _Ledger = ledger::Ledger;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1080,25 +1145,9 @@ mod tests {
     }
 
     #[test]
-    fn guarded_batches_cannot_be_read_as_unconditional_writes() {
-        #[derive(Deserialize)]
-        struct Legacy {
-            #[serde(rename = "facts")]
-            _facts: Vec<WireFact>,
-        }
+    fn a_settlement_needs_its_delivery_identity() {
         let missing_id =
             br#"{"time_ms":0,"settlements":[{"seq":1,"to":"out","outcome":"Delivered"}]}"#;
         assert!(serde_json::from_slice::<Batch>(missing_id).is_err());
-        let old = br#"{"time_ms":0,"facts":[]}"#;
-        let mut batch: Batch = serde_json::from_slice(old).unwrap();
-        assert_eq!(batch.expected, None);
-        batch.payload = Payload::Entries(Vec::new());
-        batch.expected = Some(Head::EMPTY);
-        let encoded = serde_json::to_vec(&batch).unwrap();
-        assert!(serde_json::from_slice::<Legacy>(&encoded).is_err());
-        assert_eq!(
-            serde_json::from_slice::<Batch>(&encoded).unwrap().expected,
-            batch.expected
-        );
     }
 }

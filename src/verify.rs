@@ -4,6 +4,7 @@ use std::io::{self, BufRead, BufReader, Read};
 
 use crate::{
     Digest, Error, Head, MAX_LINE_BYTES, Owed, PublicKey, Reason, SigningKey,
+    base::{self, Base, Cut, PRUNED},
     digest::parse_hex32,
     keys::{SIGNED, Signature, Signers, Trust},
     ledger::Ledger,
@@ -111,6 +112,9 @@ pub struct Verified {
     pub head: Head,
     /// That record's term (0 for an empty journal).
     pub term: u64,
+    /// The last record its writer dropped by pruning: the journal starts after it.
+    /// [`Head::EMPTY`] when it starts at the first record.
+    pub pruned: Head,
     /// Bytes after the last complete line: an append that never finished. Ignored.
     pub dropped_bytes: u64,
     /// The deliveries still owed at the head, oldest first.
@@ -133,44 +137,68 @@ pub(crate) struct Seal {
     pub term: u64,
 }
 
-impl Seal {
-    const NONE: Seal = Seal {
-        head: Head::EMPTY,
-        term: 0,
-    };
-}
-
 /// Replays records: the chain, the owed deliveries and the signatures.
 pub(crate) struct Replay {
     pub chain: Chain,
-    /// `None` when re-reading records the open already replayed.
-    pub ledger: Option<Ledger>,
+    pub ledger: Ledger,
     pub trust: Trust,
     pub seal: Option<Seal>,
     pub signers: Signers,
+    /// The base of a pruned journal, and the digest of its line.
+    pub base: Option<(Base, Digest)>,
+    /// The last cut a record announced, and the last before the last signature.
+    pub cut: Option<Cut>,
+    sealed_cut: Option<Cut>,
+    /// The record that confirmed the base.
+    confirmed: Option<u64>,
+    /// The term of the record that must confirm it, when that is known: writers that prune
+    /// alike store the same base twice, and only one announces its own.
+    pub announcer: Option<u64>,
 }
 
 impl Replay {
     pub(crate) fn new(trust: Trust) -> Replay {
         Replay {
             chain: Chain::EMPTY,
-            ledger: Some(Ledger::default()),
+            ledger: Ledger::default(),
             trust,
             seal: None,
             signers: Signers::default(),
+            base: None,
+            cut: None,
+            sealed_cut: None,
+            confirmed: None,
+            announcer: None,
         }
     }
 
-    /// Re-reads from `chain` on: links and signatures, no ledger.
-    #[cfg(feature = "object-store")]
-    pub(crate) fn rereading(chain: Chain) -> Replay {
-        Replay {
-            chain,
-            ledger: None,
-            trust: Trust::default(),
-            seal: None,
-            signers: Signers::default(),
+    /// Starts at the base in `line` (with its `\n`), in place of the records it stands for.
+    pub(crate) fn start_at(&mut self, line: &[u8]) -> Result<(), Error> {
+        let base = Base::parse(line).map_err(|reason| Error::Broken { seq: 1, reason })?;
+        self.chain = base.chain();
+        self.ledger = Ledger::from_owed(&base.owed);
+        self.base = Some((base, Digest::of(line)));
+        Ok(())
+    }
+
+    /// Refuses a journal that starts at a base no accepted record confirms.
+    pub(crate) fn check_base(&self) -> Result<(), Error> {
+        match &self.base {
+            Some((base, _)) if self.confirmed.is_none_or(|at| at > self.chain.head.seq) => {
+                Err(Error::Broken {
+                    seq: base.head.seq + 1,
+                    reason: Reason::Unconfirmed,
+                })
+            }
+            _ => Ok(()),
         }
+    }
+
+    /// The last dropped record; [`Head::EMPTY`] when none was.
+    pub(crate) fn start(&self) -> Head {
+        self.base
+            .as_ref()
+            .map_or(Head::EMPTY, |(base, _)| base.head)
     }
 
     /// Checks that `line` (with its `\n`) is the next record and applies it.
@@ -191,27 +219,100 @@ impl Replay {
                 head: self.chain.head,
                 term: self.chain.term,
             });
-            if let Some(ledger) = &mut self.ledger {
-                ledger.checkpoint();
+            self.sealed_cut = self.cut;
+            self.ledger.checkpoint();
+        } else if parsed.kind == PRUNED {
+            let cut = parsed
+                .json
+                .then(|| base::parse_pruned(&parsed.body, parsed.seq, parsed.term))
+                .flatten()
+                .ok_or(broken(Reason::Reserved))?;
+            if self
+                .base
+                .as_ref()
+                .is_some_and(|(base, digest)| (base.head.seq, *digest) == (cut.seq, cut.base))
+                && self.announcer.is_none_or(|term| term == cut.term)
+            {
+                self.confirmed.get_or_insert(cut.at);
             }
-        } else if let Some(ledger) = &mut self.ledger {
-            ledger.apply(&parsed, &digest).map_err(broken)?;
+            self.cut = Some(cut);
+        } else {
+            self.ledger.apply(&parsed, &digest).map_err(broken)?;
         }
         Ok((parsed, digest))
     }
 
+    /// What [`reset`](Self::reset) returns to: everything but the base.
+    #[cfg(feature = "object-store")]
+    pub(crate) fn mark(&self) -> Mark {
+        Mark(Replay {
+            chain: self.chain,
+            ledger: self.ledger.clone(),
+            trust: self.trust.clone(),
+            seal: self.seal,
+            signers: self.signers.clone(),
+            base: None,
+            cut: self.cut,
+            sealed_cut: self.sealed_cut,
+            confirmed: self.confirmed,
+            announcer: self.announcer,
+        })
+    }
+
+    /// Undoes the records accepted since `mark`.
+    #[cfg(feature = "object-store")]
+    pub(crate) fn reset(&mut self, mark: Mark) {
+        let base = self.base.take();
+        *self = Replay { base, ..mark.0 };
+    }
+
+    /// Goes on over records this writer just wrote: `cut` is the prune they announce, and
+    /// `key` signed them.
+    #[cfg(feature = "object-store")]
+    pub(crate) fn wrote(
+        &mut self,
+        end: Chain,
+        effects: Vec<crate::ledger::Effect>,
+        cut: Option<Cut>,
+        key: Option<PublicKey>,
+    ) {
+        self.chain = end;
+        self.ledger.commit(effects);
+        self.cut = cut.or(self.cut);
+        if let Some(key) = key {
+            self.signers.add(key);
+            self.seal = Some(Seal {
+                head: end.head,
+                term: end.term,
+            });
+            self.sealed_cut = self.cut;
+            self.ledger.checkpoint();
+        }
+    }
+
+    /// Starts at `base` from now on, which the last cut announced.
+    #[cfg(feature = "object-store")]
+    pub(crate) fn rebase(&mut self, base: Base) {
+        if let Some(cut) = self.cut {
+            self.base = Some((base, cut.base));
+            self.confirmed = Some(cut.at);
+        }
+    }
+
     /// The head after the last signature record.
     pub(crate) fn signed_head(&self) -> Head {
-        self.seal.unwrap_or(Seal::NONE).head
+        self.seal.map_or(Head::EMPTY, |seal| seal.head)
     }
 
     /// Ends the journal at the last signature record and rolls the owed deliveries back
     /// to it.
     pub(crate) fn cut(&mut self) -> Seal {
-        if let Some(ledger) = &mut self.ledger {
-            ledger.rollback();
-        }
-        let seal = self.seal.unwrap_or(Seal::NONE);
+        self.ledger.rollback();
+        self.cut = self.sealed_cut;
+        let seal = self.seal.unwrap_or(Seal {
+            head: self.start(),
+            term: self.base.as_ref().map_or(0, |(base, _)| base.term),
+        });
         self.chain = Chain {
             head: seal.head,
             term: seal.term,
@@ -220,7 +321,7 @@ impl Replay {
     }
 
     pub(crate) fn unsigned(&self) -> u64 {
-        self.chain.head.seq - self.signed_head().seq
+        self.chain.head.seq - self.signed_head().seq.max(self.start().seq)
     }
 
     fn verified(self, dropped_bytes: u64, unsigned: u64) -> Verified {
@@ -228,14 +329,19 @@ impl Replay {
         Verified {
             head: self.chain.head,
             term: self.chain.term,
+            pruned: self.start(),
             dropped_bytes,
-            owed: self.ledger.map(Ledger::into_owed).unwrap_or_default(),
+            owed: self.ledger.into_owed(),
             signed_head,
             unsigned,
             signers: self.signers.into_keys(),
         }
     }
 }
+
+/// A point a replay can go back to.
+#[cfg(feature = "object-store")]
+pub(crate) struct Mark(Replay);
 
 /// The key a signature record names, if its signature over `before` verifies strictly.
 fn signature(record: &Parsed, before: &Head) -> Result<PublicKey, Reason> {
@@ -272,21 +378,51 @@ pub(crate) fn signature_body(key: &SigningKey, head: &Head) -> String {
     )
 }
 
-/// Scans a whole journal, calling `each` with the offset and digest of every record.
+/// What a scan came across.
+pub(crate) enum Found<'a> {
+    /// The base of a pruned journal, before any record.
+    #[cfg_attr(not(feature = "transparency"), allow(dead_code))]
+    Base(&'a Base),
+    Record {
+        offset: u64,
+        seq: u64,
+        digest: Digest,
+        #[cfg_attr(not(feature = "transparency"), allow(dead_code))]
+        line: &'a [u8],
+    },
+}
+
+/// Scans a journal, calling `each` with everything in it. With `until`, it ends at that
+/// record and what follows, damaged or not, is not read.
 /// Returns the uncut replay, complete byte length and dropped tail length.
 pub(crate) fn scan<R: Read>(
     reader: R,
     trust: Trust,
-    mut each: impl FnMut(u64, &Parsed, &Digest, &[u8]),
+    until: Option<u64>,
+    mut each: impl FnMut(Found<'_>),
 ) -> Result<(Replay, u64, u64), Error> {
     let mut lines = LineReader::new(reader);
     let mut replay = Replay::new(trust);
     loop {
         let start = lines.offset;
+        if until.is_some_and(|seq| replay.chain.head.seq >= seq) {
+            return Ok((replay, start, 0));
+        }
         match lines.next_line()? {
+            Line::Complete(line) if start == 0 && line.starts_with(base::PREFIX) => {
+                replay.start_at(line)?;
+                if let Some((base, _)) = &replay.base {
+                    each(Found::Base(base));
+                }
+            }
             Line::Complete(line) => {
                 let (parsed, digest) = replay.accept(line)?;
-                each(start, &parsed, &digest, line);
+                each(Found::Record {
+                    offset: start,
+                    seq: parsed.seq,
+                    digest,
+                    line,
+                });
             }
             Line::TooLong => {
                 return Err(Error::Broken {
@@ -400,16 +536,20 @@ impl Verifier {
     /// # Errors
     ///
     /// [`Error::MissingSignature`] or [`Error::Incomplete`] if a requested policy fails.
-    /// As [`verify`], plus [`Error::Truncated`], [`Error::Forked`] or [`Error::Extended`] against the head.
+    /// As [`verify`], plus [`Error::Truncated`], [`Error::Forked`] or [`Error::Extended`]
+    /// against the head, or [`Error::Pruned`] for a head before the first record kept.
     pub fn verify(&self, reader: impl Read) -> Result<Verified, Error> {
         let mut at = None;
         let wanted = self.head.map(|h| h.seq);
-        let (mut replay, _, dropped_bytes) =
-            scan(reader, Trust(self.trust.clone()), |_, parsed, digest, _| {
-                if Some(parsed.seq) == wanted {
-                    at = Some(*digest);
-                }
-            })?;
+        let (mut replay, _, dropped_bytes) = scan(
+            reader,
+            Trust(self.trust.clone()),
+            None,
+            |found| match found {
+                Found::Record { seq, digest, .. } if Some(seq) == wanted => at = Some(digest),
+                _ => {}
+            },
+        )?;
         let unsigned = replay.unsigned();
         if self.require_signature && replay.signed_head() == Head::EMPTY {
             return Err(Error::MissingSignature {
@@ -428,10 +568,17 @@ impl Verifier {
         if !self.trust.is_empty() {
             replay.cut();
         }
+        replay.check_base()?;
         let journal = replay.chain.head;
         if let Some(head) = &self.head {
+            let pruned = replay.start();
+            if (1..pruned.seq).contains(&head.seq) {
+                return Err(Error::Pruned { seq: pruned.seq });
+            }
             let found = if head.seq == 0 {
                 Some(Digest::ZERO)
+            } else if head.seq == pruned.seq {
+                Some(pruned.digest)
             } else if head.seq <= journal.seq {
                 at
             } else {
@@ -464,15 +611,17 @@ impl Verifier {
     }
 }
 
-/// Verifies the lines of one segment onto `replay`, calling `each` for every record.
+/// Verifies the lines of one segment onto `replay`, calling `each` with the offset and
+/// digest of every record.
 ///
 /// A segment is written in one piece, so it must end with a complete line.
 #[cfg_attr(not(feature = "object-store"), allow(dead_code))]
 pub(crate) fn segment(
     bytes: &[u8],
     replay: &mut Replay,
-    mut each: impl FnMut(Parsed, Digest),
+    mut each: impl FnMut(u64, Digest),
 ) -> Result<(), Error> {
+    let mut offset = 0;
     for line in bytes.split_inclusive(|&b| b == b'\n') {
         let seq = replay.chain.head.seq + 1;
         if line.len() > MAX_LINE_BYTES {
@@ -487,8 +636,9 @@ pub(crate) fn segment(
                 reason: Reason::Malformed("a segment that ends with a complete line"),
             });
         }
-        let (parsed, digest) = replay.accept(line)?;
-        each(parsed, digest);
+        let (_, digest) = replay.accept(line)?;
+        each(offset, digest);
+        offset += line.len() as u64;
     }
     Ok(())
 }

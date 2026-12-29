@@ -69,6 +69,7 @@
     <a class="card" href="{{ get_url(path='@/docs/raft.md') }}"><h3>Raft group</h3><p>Replicate the journal across voters with automatic leader election.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/personal-data.md') }}"><h3>Personal data</h3><p>Keep identifying bytes in an erasable spool and store only a salted reference in the journal.</p></a>
     <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#snapshots"><h3>Snapshots</h3><p>Rebuild state from a saved snapshot and replay only later records.</p></a>
+    <a class="card" href="{{ get_url(path='@/docs/journal.md') }}#prune"><h3>Pruning</h3><p>Drop old records and keep your state in their place. The rest of the chain still verifies.</p></a>
   </div>
 </section>
 

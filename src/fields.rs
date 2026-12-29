@@ -18,7 +18,19 @@ use crate::Digest;
 /// one field, `/json`.
 pub const MAX_JSON_MEMBERS: usize = 64;
 /// Fields of one record at most: eight record members and the JSON members.
-pub(super) const MAX_FIELDS: usize = 8 + MAX_JSON_MEMBERS;
+#[cfg(feature = "transparency")]
+pub(crate) const MAX_FIELDS: usize = 8 + MAX_JSON_MEMBERS;
+
+/// The RFC 9162 leaf of exact bytes.
+pub(crate) fn leaf(bytes: &[u8]) -> Digest {
+    Digest::from_bytes(
+        Sha256::new()
+            .chain_update([0])
+            .chain_update(bytes)
+            .finalize()
+            .into(),
+    )
+}
 
 fn field_digest(pointer: &str, value: &[u8]) -> Digest {
     let len = u32::try_from(pointer.len()).unwrap_or(u32::MAX);
@@ -233,19 +245,21 @@ pub(crate) fn record_leaf(line: &[u8]) -> Digest {
     if visit(body, |p, v| outer.update(field_digest(p, v).as_bytes())) {
         Digest::from_bytes(outer.finalize().into())
     } else {
-        super::tree::leaf(line)
+        leaf(line)
     }
 }
 
 /// The field list of a record line: each pointer and its digest, in order.
-pub(super) fn fields(line: &[u8]) -> Option<Vec<(String, Digest)>> {
+#[cfg(feature = "transparency")]
+pub(crate) fn fields(line: &[u8]) -> Option<Vec<(String, Digest)>> {
     let body = line.strip_suffix(b"\n").unwrap_or(line);
     let mut fields = Vec::new();
     visit(body, |p, v| fields.push((p.to_owned(), field_digest(p, v)))).then_some(fields)
 }
 
 /// The leaf over a list of field digests.
-pub(super) fn leaf_of(digests: &[Digest]) -> Digest {
+#[cfg(feature = "transparency")]
+pub(crate) fn leaf_of(digests: &[Digest]) -> Digest {
     let mut hasher = Sha256::new().chain_update([0]);
     for digest in digests {
         hasher.update(digest.as_bytes());
@@ -253,10 +267,13 @@ pub(super) fn leaf_of(digests: &[Digest]) -> Digest {
     Digest::from_bytes(hasher.finalize().into())
 }
 
-/// The fields of `copy` whose digests are not among the authenticated `original` ones
-/// (`/json` only if no JSON member is among them), and how many fewer fields the copy has
-/// than the logged record.
-pub(super) fn compare(copy: &[(String, Digest)], original: &[Digest]) -> (Vec<String>, usize) {
+/// Compares a copy's fields with the authenticated digests of the logged record.
+///
+/// Returns the pointers of the copy that changed, and how many fewer fields it has. A
+/// changed member explains the changed body, so `/json` is named only when no member can
+/// be: also when only one of the two bodies is split into members.
+#[cfg(feature = "transparency")]
+pub(crate) fn compare(copy: &[(String, Digest)], original: &[Digest]) -> (Vec<String>, usize) {
     let mut unmatched = original.to_vec();
     let mut changed = Vec::new();
     for (pointer, digest) in copy {
@@ -266,13 +283,26 @@ pub(super) fn compare(copy: &[(String, Digest)], original: &[Digest]) -> (Vec<St
             changed.push(pointer.clone());
         }
     }
-    // A changed member explains the changed body: name `/json` only when no member does.
+    // `/v` to `/kind`, perhaps `/owes`, `/prev` and the body come before the members.
+    let split = |fields: usize, prev: usize| fields > prev + 2;
+    let prev = copy.iter().position(|(p, _)| p == "/prev").unwrap_or(5);
+    let logged_prev = copy
+        .get(prev)
+        .and_then(|(_, digest)| original.iter().position(|d| d == digest))
+        .unwrap_or(prev);
+    if changed.iter().any(|p| p == "/json")
+        && split(copy.len(), prev) != split(original.len(), logged_prev)
+    {
+        changed.retain(|p| !p.starts_with("/json/"));
+        return (changed, 0);
+    }
     if changed.iter().any(|p| p.starts_with("/json/")) {
         changed.retain(|p| p != "/json");
     }
     (changed, original.len().saturating_sub(copy.len()))
 }
 
+#[cfg(feature = "transparency")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,8 +421,8 @@ mod tests {
     /// record's leaf, and the tree root, for other implementations of the leaf.
     fn leaves_vector() -> String {
         use std::fmt::Write as _;
-        let data = include_bytes!("../../vectors/intact.jsonl");
-        let mut tree = super::super::Tree::default();
+        let data = include_bytes!("../vectors/intact.jsonl");
+        let mut tree = crate::transparency::Tree::default();
         let mut out = String::from(
             "# factlog record leaves v1: seq, JSON Pointer and field digest per field;\n\
              # seq, \"leaf\" and the record's leaf; then the tree size and root.\n",

@@ -1,6 +1,6 @@
 +++
 title = "Audit log on S3 with writer failover"
-description = "Use conditional writes for single-writer failover on object storage. Merge journal segments to reduce reads during takeover."
+description = "Use conditional writes for single-writer failover on object storage. Merge segments for a fast takeover and prune old records."
 weight = 70
 [extra]
 nav = "Object store"
@@ -57,73 +57,102 @@ refuses stores that silently ignore conditional writes (`Error::Unsupported`).
 ## Unknown outcomes
 
 A request can fail after the store applied it: a timeout, a dropped connection, or your
-`append` future cancelled mid-flight. factlog resolves it by reading the segment back:
-its own bytes mean success, someone else's mean deposed, and absence means the handle
-refuses writes until reopened (`Error::Poisoned`), because a late write might still land.
-A cancelled append is never mistaken for a takeover.
+`append` future cancelled mid-flight. factlog tells the cases apart:
 
-## Fast opens: merged chunks
+| Result of an append | Means |
+|---|---|
+| `Ok(head)` | The batch is in the journal. |
+| `Error::Store` | Nothing was written. Append it again when the store answers. |
+| `Error::InDoubt` | The store failed and has not answered since. Do not append the batch again yet. |
+| `Error::Deposed` | Another writer took over. Nothing was written by this call. |
 
-By default, the writer acknowledges an append without waiting for chunk creation.
-Each unmerged segment adds a GET to a future open. To keep takeover fast, schedule
-a merge on the same writer between batches. The local count includes empty writer
-claims and takes constant time. Pick a threshold based on your store's read latency.
+After `InDoubt`, or after dropping the future, `refresh()` finds out: it returns a head that
+includes the batch or does not. The next write does the same first. If the batch is absent,
+factlog takes its slot with an empty segment, so a late request can no longer land. The
+handle stays usable; there is no need to reopen.
+
+## Follow a journal
+
+A reader calls `refresh()` to read what was written since. It fetches only the new
+segments and verifies them against what it holds.
 
 ```rust
-// Run during an idle interval. Handle maintenance errors separately from appends.
-if journal.unmerged_segments() >= 1_000 {
-    journal.merge().await?;
+let mut reader = ObjectJournal::open_read_only(store, "seats").await?;
+let seen = reader.head();
+if reader.refresh().await?.seq > seen.seq {
+    let mut records = reader.records_after(seen.seq)?;
+    while let Some(record) = records.next().await { state.apply(&record?); }
 }
 ```
 
-Each call copies a contiguous run of at least two segments into one immutable
-`seats/chunks/<first>-<last>.jsonl` object. It returns the inclusive range or
-`None` if there is too little to merge. Check the backlog again after a large
-merge. A call selects at most **256 MiB** of source data before starting up to
-**16** concurrent reads. It verifies the pieces in order and uploads the original
-buffers. A retry that finds an existing chunk compares every byte, which can
-require another chunk's worth of memory.
+`record(seq)` reads one record with one range request of about its size. `records_after`
+reads ahead with up to 16 requests of 4 MiB.
 
-**Keep every original segment.** Deleting one would let a delayed create reuse
-its slot and acknowledge a record missing from the chunk. A writer that runs
-out of terms or segment numbers returns `Error::Exhausted`. You can still open
-the journal read-only to audit it.
+## Fast opens: merged chunks
 
-For automatic inline merges, set `merge_every(1_000)` on the options. The
-triggering append then waits for maintenance. Failed merges leave the backlog
-for a later attempt. With this setting, the 2,500 small appends in the integration
-test reopen in at most 503 GETs including the claim. Run `just object-maintenance`
-to compare both schedules with a simulated 2 ms delay per request.
+Each append adds a segment, and an open reads every segment that no chunk holds. Merge
+between batches to keep a takeover fast:
+
+```rust
+if journal.unmerged_segments() >= 100 {
+    journal.merge().await?;          // handle its errors apart from those of appends
+}
+```
+
+A merge copies the segments after the last chunk into one immutable object,
+`seats/chunks/<first>-<last>.jsonl`, together with smaller chunks before them. However often
+you merge, a journal of *n* bytes ends up with about *n* / 64 MiB full chunks and a few
+growing ones. Superseded chunks are deleted. It returns the range of segments merged, or
+`None` when there was nothing to do.
+
+Merging borrows the writer: appends wait for it. With a simulated 2 ms per request, 2,000
+appends merged every 100 reopened with two GETs. One merge took 27 ms (`just object-maintenance`).
+
+**Never delete a segment.** A delayed create could reuse its number and acknowledge a
+record that is missing from the chunk. A writer that runs out of terms or segment numbers
+returns `Error::Exhausted`; the journal still opens read-only.
+
+## Prune
+
+[`prune`](@/docs/journal.md#prune) works as on files: it drops the records up to a sequence
+and keeps your state in their place.
+
+```rust
+journal.prune(cut, &serde_json::to_vec(&state_at_cut)?).await?;
+```
+
+It writes the state and the kept records of the last affected object to `seats/bases/`,
+announces that in the chain and then overwrites the dropped segments with empty objects.
+If it is interrupted, the journal is intact and the next writer finishes the job. After
+`Error::Store`, call it again to be sure the old records are gone.
+
+An empty object remains for each dropped segment. A bucket that keeps old versions also
+keeps the dropped records: let a lifecycle rule expire noncurrent versions.
 
 ## Memory during verification
 
-Each open reserves up to **256 MiB** of encoded segment and chunk payloads across
-at most **16** concurrent GETs. A completed response keeps its reservation until
-earlier pieces have verified. One full chunk can occupy the entire window. A segment
-can hold up to 64 MiB. Empty writer claims still use a request slot.
+An open holds up to **256 MiB** of payloads across at most **16** concurrent GETs. A
+completed response keeps its reservation until earlier pieces have verified. Segments and
+chunks are at most 64 MiB. A merge holds the chunk it writes. Replaying holds up to 64 MiB.
 
-The listed length, GET metadata, returned range and actual bytes must agree.
-Rereads also check the previously verified ending head. On disagreement, investigate
-the store before retrying. This budget excludes transport fragments, the ledger,
-decoded records, merge output, snapshots, spool data and concurrent opens.
+The listed length, GET metadata, returned range and actual bytes must agree. On
+disagreement, investigate the store before retrying. The budget excludes transport
+buffers, decoded records, snapshots, spool data and concurrent opens.
 
 ## Takeover, measured
 
 `scripts/drill.sh` runs a drill against MinIO and SeaweedFS in Docker: a writer appends
 under load, goes silent, another instance takes over, and the old writer comes back.
 
-One local run measured the interval through the new writer's first acknowledgement.
+One local run, timed until the new writer's first acknowledgement:
 
 | Store | Acknowledged records | Open | Total takeover | Later merge |
 |---|---:|---:|---:|---:|
-| MinIO | 3,601 | 226 ms | 246 ms | 265 ms |
-| SeaweedFS | 12,321 | 204 ms | 205 ms | 144 ms |
+| MinIO | 7,631 | 65 ms | 70 ms | 57 ms |
+| SeaweedFS | 18,541 | 166 ms | 167 ms | 171 ms |
 
-Both stores deposed the older writer. Every acknowledged record was present
-exactly once. The two runs accumulated different amounts of history in local
-containers, so these numbers cannot rank the stores.
-The default writer schedules no merge during takeover. The drill merges after
-timing takeover and verifies every acknowledgement through the resulting chunk.
+Both stores deposed the old writer, and every acknowledged record was present exactly once,
+also after the merge. The journals differ in length, so the numbers do not rank the stores.
 Run the drill against your own store before you rely on it.
 
 ## Auditing a bucket
@@ -133,10 +162,15 @@ aws s3 sync s3://journals/seats/segments segments
 cat segments/*.jsonl | factlog verify -
 ```
 
+If the journal was pruned, sync `bases` too and put it first:
+`cat bases/*.jsonl segments/*.jsonl | factlog verify -`.
+
 ## Store requirements
 
 - **Conditional create** (`If-None-Match: *` → 412). AWS S3, MinIO and SeaweedFS support
   it; factlog refuses to open a writer on a store that ignores it.
 - **Read-after-write and list-after-write consistency**, as S3 provides.
-- **Versioned buckets** keep erased spool entries as old versions: disable versioning for
-  the spool prefix, or expire noncurrent versions.
+- **Overwrite and delete** permission, for `prune`, `merge` and the spool. A bucket with
+  object lock can hold a journal, but not prune it.
+- **Versioned buckets** keep erased spool entries and pruned records as old versions:
+  disable versioning, or expire noncurrent versions.

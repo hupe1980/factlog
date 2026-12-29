@@ -2,9 +2,9 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
-use super::fields::{self, MAX_FIELDS};
 use super::{Checkpoint, Error, InclusionProof, MAX_NOTE_BYTES, Result, Tree};
 use crate::Digest;
+use crate::fields::{self, MAX_FIELDS};
 
 /// Maximum detached proof length including the checkpoint and a record's field list.
 pub const MAX_PROOF_BYTES: usize = MAX_NOTE_BYTES + 8192;

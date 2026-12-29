@@ -8,7 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures_util::stream::BoxStream;
+use futures_util::{StreamExt, future::BoxFuture, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, memory::InMemory,
@@ -26,6 +26,11 @@ pub struct Faults {
     pub put_lost: u32,
     /// A put is applied, then reports an error: an unknown outcome.
     pub put_unacknowledged: u32,
+    /// A put is applied, then refused: a store client that repeated a create whose answer it
+    /// lost.
+    pub put_repeated: u32,
+    /// A put fails, and is applied some calls later: a request that was still on its way.
+    pub put_late: u32,
     /// A get or list fails.
     pub read_fails: u32,
     /// Up to this many scheduler yields before each call: interleavings and stalls.
@@ -38,6 +43,10 @@ pub struct Faults {
     pub hang_next_put: bool,
     /// Puts to paths containing this fail.
     pub fail_puts_to: Option<&'static str>,
+    /// After this many more puts and deletes, every one fails.
+    pub writes_left: Option<u32>,
+    /// Listings leave out the object with this end of its path.
+    pub unlisted: Option<&'static str>,
 }
 
 pub struct Faulty {
@@ -45,6 +54,9 @@ pub struct Faulty {
     third_read: tokio::sync::Notify,
     state: Mutex<(u64, Faults)>,
     gets: std::sync::atomic::AtomicU64,
+    bytes: std::sync::atomic::AtomicU64,
+    late: Mutex<Vec<(u32, Path, PutPayload, PutOptions)>>,
+    before_put: Mutex<Option<BoxFuture<'static, ()>>>,
 }
 
 impl Faulty {
@@ -54,6 +66,9 @@ impl Faulty {
             third_read: tokio::sync::Notify::new(),
             state: Mutex::new((seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1, faults)),
             gets: std::sync::atomic::AtomicU64::new(0),
+            bytes: std::sync::atomic::AtomicU64::new(0),
+            late: Mutex::default(),
+            before_put: Mutex::default(),
         })
     }
 
@@ -64,6 +79,44 @@ impl Faulty {
     /// Objects read so far, and reset the count.
     pub fn take_gets(&self) -> u64 {
         self.gets.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Bytes read so far, and reset the count.
+    pub fn take_bytes(&self) -> u64 {
+        self.bytes.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Runs `act` when the next put arrives, before it is applied.
+    pub fn before_next_put(&self, act: impl Future<Output = ()> + Send + 'static) {
+        *self.before_put.lock().unwrap() = Some(Box::pin(act));
+    }
+
+    /// Whether one more put or delete goes through.
+    fn spend_write(&self) -> bool {
+        match &mut self.state.lock().unwrap().1.writes_left {
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
+            }
+            None => true,
+        }
+    }
+
+    /// Applies the late puts whose time has come, or `all` of them.
+    pub async fn deliver(&self, all: bool) {
+        let due: Vec<_> = {
+            let mut late = self.late.lock().unwrap();
+            for put in late.iter_mut() {
+                put.0 = put.0.saturating_sub(1);
+            }
+            let (due, rest) = late.drain(..).partition(|put| all || put.0 == 0);
+            *late = rest;
+            due
+        };
+        for (_, path, payload, options) in due {
+            let _ = self.inner.put_opts(&path, payload, options).await;
+        }
     }
 
     pub fn inner(&self) -> &InMemory {
@@ -123,6 +176,14 @@ impl ObjectStore for Faulty {
         mut opts: PutOptions,
     ) -> Result<PutResult> {
         self.stall().await;
+        self.deliver(false).await;
+        let act = self.before_put.lock().unwrap().take();
+        if let Some(act) = act {
+            act.await;
+        }
+        if !self.spend_write() {
+            return Err(Self::generic("no writes left"));
+        }
         let faults = self.faults();
         if !faults.latency.is_zero() {
             tokio::time::sleep(faults.latency).await;
@@ -145,6 +206,12 @@ impl ObjectStore for Faulty {
         if self.roll() < faults.put_lost {
             return Err(Self::generic("lost put"));
         }
+        if self.roll() < faults.put_late {
+            let calls = 1 + self.roll() % 20;
+            let put = (calls, location.clone(), payload, opts);
+            self.late.lock().unwrap().push(put);
+            return Err(Self::generic("late put"));
+        }
         let result = self.inner.put_opts(location, payload, opts).await;
         if faults.hang_next_put {
             self.state.lock().unwrap().1.hang_next_put = false;
@@ -152,6 +219,12 @@ impl ObjectStore for Faulty {
         }
         if result.is_ok() && self.roll() < faults.put_unacknowledged {
             return Err(Self::generic("unacknowledged put"));
+        }
+        if result.is_ok() && self.roll() < faults.put_repeated {
+            return Err(object_store::Error::AlreadyExists {
+                path: location.to_string(),
+                source: "injected: repeated".into(),
+            });
         }
         self.stall().await;
         result
@@ -172,7 +245,7 @@ impl ObjectStore for Faulty {
             tokio::time::sleep(latency).await;
         }
         if matches!(self.faults().bad_get, Some("stall" | "large"))
-            && location.as_ref().ends_with("00000000000000000001.jsonl")
+            && location.as_ref().ends_with("00000000000000000002.jsonl")
         {
             std::future::pending::<()>().await;
         }
@@ -181,6 +254,10 @@ impl ObjectStore for Faulty {
             return Err(Self::generic("failed get"));
         }
         let mut got = self.inner.get_opts(location, options).await?;
+        self.bytes.fetch_add(
+            got.range.end - got.range.start,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         if self.faults().bad_get == Some("reverse") {
             if location.as_ref().ends_with("00000000000000000002.jsonl") {
                 self.third_read.notified().await;
@@ -220,6 +297,12 @@ impl ObjectStore for Faulty {
         &self,
         locations: BoxStream<'static, Result<Path>>,
     ) -> BoxStream<'static, Result<Path>> {
+        let allowed = self.spend_write();
+        if !allowed {
+            return Box::pin(futures_util::stream::once(async {
+                Err(Self::generic("no writes left"))
+            }));
+        }
         self.inner.delete_stream(locations)
     }
 
@@ -229,15 +312,21 @@ impl ObjectStore for Faulty {
                 Err(Self::generic("failed list"))
             }));
         }
-        let list = self.inner.list(prefix);
+        let unlisted = self.faults().unlisted;
+        let list = self.inner.list(prefix).filter(move |meta| {
+            let listed = !matches!((meta, unlisted), (Ok(meta), Some(end)) if meta.location.as_ref().ends_with(end));
+            std::future::ready(listed)
+        });
         if self.faults().bad_get == Some("large") {
             use futures_util::TryStreamExt;
             return Box::pin(list.map_ok(|mut meta| {
-                meta.size = factlog::MAX_SEGMENT_BYTES as u64;
+                if meta.size > 0 {
+                    meta.size = factlog::MAX_SEGMENT_BYTES as u64;
+                }
                 meta
             }));
         }
-        list
+        Box::pin(list)
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> {

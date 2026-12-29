@@ -2,7 +2,7 @@
 //! every file verifies exactly as `vectors/MANIFEST` says.
 //!
 //! `FACTLOG_BLESS=1 cargo test --test vectors` rewrites them. A change to these files is a
-//! format change: a new major version.
+//! format change: a new major version if an existing file changes.
 
 mod common;
 
@@ -91,7 +91,6 @@ fn uppercase_prev(line: &[u8]) -> Vec<u8> {
     format!("{}{upper}{}", &line[..at], &line[at + 64..]).into_bytes()
 }
 
-/// Every vector file and its bytes.
 /// The published test key: never use it for anything else.
 fn test_key() -> factlog::SigningKey {
     factlog::SigningKey::from_bytes(&[0x42; 32])
@@ -116,6 +115,33 @@ fn signed() -> Vec<Vec<u8>> {
     common::lines(dir.path())
 }
 
+/// Signed appends cut after record 7, where record 3's delivery was still owed; record 11
+/// settles it and record 13 confirms the cut.
+fn pruned() -> Vec<Vec<u8>> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = factlog::Journal::options()
+        .create(true)
+        .clock(|| common::at(0))
+        .sign_with(test_key())
+        .open(dir.path())
+        .unwrap();
+    for n in 1..=5u8 {
+        let fact = Fact::new("example.count", vec![n]);
+        journal
+            .append(if n == 2 { fact.owe("mailer") } else { fact })
+            .unwrap();
+    }
+    let mailer = journal.owed().remove(0);
+    journal
+        .settle(&mailer, factlog::Outcome::Delivered)
+        .unwrap();
+    journal.prune(7, b"count 4").unwrap();
+    drop(journal);
+    common::lines(dir.path())
+}
+
+/// Every vector file and its bytes.
+#[allow(clippy::too_many_lines)] // one entry per file
 fn files() -> Vec<(&'static str, Vec<u8>)> {
     let l = intact();
     let s = signed();
@@ -146,7 +172,29 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
     sequence.remove(2);
     let mut term = l.clone();
     term[4] = edit(&l[4], "\"term\":2", "\"term\":1");
+    let p = pruned();
+    let rebased = |from: &str, to: &str| {
+        let mut lines = p.clone();
+        lines[0] = edit(&p[0], from, to);
+        lines.concat()
+    };
+    let owed = text(&p[0]);
+    let owed = &owed[owed.find("\"owed\":[").unwrap()..owed.find("],\"state\"").unwrap()];
+    let (mut announced, last) = (p.clone(), p.len() - 1);
+    announced.pop();
+    announced[last - 1] = edit(&p[last - 1], "\"json\":{\"seq\":7", "\"json\":{\"seq\":13");
     vec![
+        ("pruned.jsonl", p.concat()),
+        ("pruned-unconfirmed.jsonl", p[..last - 1].concat()),
+        ("pruned-without-base.jsonl", p[1..].concat()),
+        (
+            "pruned-state.jsonl",
+            rebased("Y291bnQgNA==", "Y291bnQgNQ=="),
+        ),
+        ("pruned-owed.jsonl", rebased(owed, "\"owed\":[")),
+        ("pruned-term.jsonl", rebased("\"term\":1", "\"term\":2")),
+        ("pruned-base.jsonl", rebased("\"base\":7", "\"base\": 7")),
+        ("pruned-ahead.jsonl", announced.concat()),
         ("intact.jsonl", l.concat()),
         ("signed.jsonl", s.concat()),
         ("signed-forged-tail.jsonl", relink(&forged_tail)),
@@ -228,6 +276,8 @@ fn reason(keyword: &str) -> fn(&Reason) -> bool {
         "json" => |r| *r == Reason::Json,
         "notowed" => |r| *r == Reason::NotOwed,
         "reserved" => |r| *r == Reason::Reserved,
+        "base" => |r| *r == Reason::Base,
+        "unconfirmed" => |r| *r == Reason::Unconfirmed,
         "signature" => |r| *r == Reason::Signature,
         other => panic!("unknown reason {other} in MANIFEST"),
     }
@@ -355,5 +405,5 @@ fn vectors_are_reproduced_and_verify_as_listed() {
         .unwrap()
         .parse::<factlog::Head>()
         .unwrap();
-    assert_eq!(verify(&files[0].1[..]).unwrap().head, last);
+    assert_eq!(verify(&intact().concat()[..]).unwrap().head, last);
 }

@@ -1,10 +1,6 @@
 //! Owed deliveries: obligations in facts, outcomes as records, the queue rebuilt on open.
 
-use std::collections::BTreeMap;
-#[cfg(not(test))]
-use std::collections::BTreeSet as Seen;
-#[cfg(test)]
-use tests::Seen;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest as _, Sha256};
 
@@ -50,6 +46,10 @@ pub struct Owed {
 }
 
 impl Owed {
+    pub(crate) fn new(seq: u64, to: String, kind: String, id: Digest) -> Owed {
+        Owed { seq, to, kind, id }
+    }
+
     /// The owing record.
     #[must_use]
     pub fn seq(&self) -> u64 {
@@ -123,7 +123,9 @@ pub(crate) fn is_outcome_kind(kind: &[u8]) -> bool {
 
 /// The reserved kinds a journal may hold.
 pub(crate) fn is_reserved_kind(kind: &[u8]) -> bool {
-    is_outcome_kind(kind) || kind == crate::keys::SIGNED.as_bytes()
+    is_outcome_kind(kind)
+        || kind == crate::keys::SIGNED.as_bytes()
+        || kind == crate::base::PRUNED.as_bytes()
 }
 
 fn identity(digest: &Digest, to: &str) -> Digest {
@@ -178,6 +180,22 @@ pub(crate) fn effects(seq: u64, fact: &Fact, digest: &Digest) -> Vec<Effect> {
 }
 
 impl Ledger {
+    /// The deliveries owed at the base of a pruned journal.
+    pub(crate) fn from_owed(owed: &[Owed]) -> Ledger {
+        Ledger {
+            owed: owed
+                .iter()
+                .map(|o| ((o.seq, o.to.clone()), o.clone()))
+                .collect(),
+            undo: None,
+        }
+    }
+
+    /// The oldest record that still owes a delivery.
+    pub(crate) fn oldest(&self) -> Option<u64> {
+        self.owed.keys().next().map(|(seq, _)| *seq)
+    }
+
     /// Applies a verified record; an outcome must settle something owed.
     pub(crate) fn apply(&mut self, record: &Parsed, digest: &Digest) -> Result<(), Reason> {
         if is_outcome_kind(record.kind.as_bytes()) {
@@ -260,24 +278,6 @@ impl Ledger {
         self.owed.values().cloned().collect()
     }
 
-    /// Checks that every settled delivery is owed and none repeats.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
-    pub(crate) fn check_settles<'a>(
-        &self,
-        keys: impl IntoIterator<Item = &'a (u64, String)>,
-    ) -> Result<(), Error> {
-        let mut seen = Seen::new();
-        for key in keys {
-            if !seen.insert(key) || !self.owed.contains_key(key) {
-                return Err(Error::NotOwed {
-                    seq: key.0,
-                    to: key.1.clone(),
-                });
-            }
-        }
-        Ok(())
-    }
-
     /// The outcome facts for `items`, if every one is owed and none repeats.
     pub(crate) fn settlements(
         &self,
@@ -286,7 +286,7 @@ impl Ledger {
         self.outcomes(items.into_iter().map(Settlement::from))
     }
 
-    fn resolve(&self, item: &Settlement, seen: &mut Seen<Digest>) -> Result<&Owed, Error> {
+    fn resolve(&self, item: &Settlement, seen: &mut BTreeSet<Digest>) -> Result<&Owed, Error> {
         self.owed
             .get(&(item.seq, item.to.clone()))
             .filter(|owed| owed.id == item.id && seen.insert(item.id))
@@ -298,7 +298,7 @@ impl Ledger {
 
     #[cfg(feature = "raft")]
     pub(crate) fn validate(&self, items: &[Settlement]) -> Result<(), Error> {
-        let mut seen = Seen::new();
+        let mut seen = BTreeSet::new();
         for item in items {
             self.resolve(item, &mut seen)?;
         }
@@ -309,7 +309,7 @@ impl Ledger {
         &self,
         items: impl IntoIterator<Item = Settlement>,
     ) -> Result<Vec<Fact>, Error> {
-        let mut seen = Seen::new();
+        let mut seen = BTreeSet::new();
         items
             .into_iter()
             .map(|item| {
@@ -323,80 +323,6 @@ impl Ledger {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Instrument only the duplicate index. The ledger lookup is independent.
-    thread_local! { static COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
-    #[derive(PartialEq, Eq)]
-    struct Counted<T>(T);
-    impl<T: Ord> Ord for Counted<T> {
-        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            COMPARISONS.set(COMPARISONS.get() + 1);
-            self.0.cmp(&other.0)
-        }
-    }
-    impl<T: Ord> PartialOrd for Counted<T> {
-        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-            Some(self.cmp(other))
-        }
-    }
-
-    pub(super) struct Seen<T>(std::collections::BTreeSet<Counted<T>>);
-    impl<T: Ord> Seen<T> {
-        pub(super) fn new() -> Self {
-            Self(std::collections::BTreeSet::new())
-        }
-        pub(super) fn insert(&mut self, value: T) -> bool {
-            self.0.insert(Counted(value))
-        }
-    }
-
-    #[test]
-    fn bounded_duplicate_checks() {
-        for n in [1000usize, 10000] {
-            let mut ledger = Ledger::default();
-            for seq in 1..=n as u64 {
-                let mut id = [0; 32];
-                id[..8].copy_from_slice(&seq.to_be_bytes());
-                ledger.insert(Owed {
-                    seq,
-                    to: "out".into(),
-                    kind: "k".into(),
-                    id: Digest::from_bytes(id),
-                });
-            }
-            let mut items = ledger.owed();
-            for shape in ["sorted", "shuffled", "duplicate"] {
-                if shape == "shuffled" {
-                    items.sort_by_cached_key(|item| Digest::of(&item.seq.to_be_bytes()));
-                }
-                if shape == "duplicate" {
-                    items[n - 1] = items[0].clone();
-                }
-                let keys: Vec<_> = items.iter().map(|o| (o.seq, o.to.clone())).collect();
-                for legacy in [true, false] {
-                    COMPARISONS.set(0);
-                    let start = std::time::Instant::now();
-                    let ok = if legacy {
-                        ledger.check_settles(&keys).is_ok()
-                    } else {
-                        ledger
-                            .settlements(
-                                items.iter().cloned().map(|item| (item, Outcome::Delivered)),
-                            )
-                            .is_ok()
-                    };
-                    let count = COMPARISONS.get();
-                    eprintln!(
-                        "{n} {shape} legacy={legacy} {count} comparisons {:?}",
-                        start.elapsed()
-                    );
-                    assert_eq!(ok, shape != "duplicate");
-                    assert!((n - 1..16 * n * (n.ilog2() as usize + 1)).contains(&count));
-                }
-            }
-        }
-    }
 
     #[test]
     fn outcome_bodies_are_canonical() {

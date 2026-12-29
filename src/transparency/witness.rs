@@ -51,7 +51,7 @@ impl Witness {
             "{origin}\n0\n{}\n",
             BASE64.encode(Digest::of(&[]).as_bytes())
         );
-        let line = signer.cosign(origin, 0, Digest::of(&[]), clock(now())?)?;
+        let line = signer.cosign(origin, 0, Digest::of(&[]), now()?)?;
         let first = own(&format!("{empty}\n{line}"), origin, &vkey)?;
         Ok(Self {
             state: State::create(dir, first)?,
@@ -99,18 +99,24 @@ impl Witness {
     /// # Errors
     /// [`Error::Conflict`] with the size to start from if the request starts elsewhere (HTTP
     /// 409), [`Error::Fork`] if the log signed two histories of one size. Rejects malformed
-    /// requests, missing log signatures, smaller trees, false proofs and a clock before 1970.
+    /// requests, missing log signatures, smaller trees, false proofs and a clock behind the
+    /// last cosignature.
     /// A refusal changes nothing. After a storage failure, reopen the witness.
     pub fn cosign(&mut self, request: &str) -> Result<String> {
-        self.cosign_at(request, now())
+        self.cosign_at(request, now()?)
     }
 
     fn cosign_at(&mut self, request: &str, time: u64) -> Result<String> {
         self.state.usable()?;
-        let time = clock(time)?;
         let (old, proof, note) = parse(request)?;
         let new = Checkpoint::verify(note, &self.log)?;
         let last = self.latest();
+        // Two times would contradict each other about which checkpoint was the latest.
+        if last.witnessed_at() > Some(time) {
+            return Err(Error::Argument(
+                "the clock is behind the last cosignature: set it before cosigning",
+            ));
+        }
         if new.size() == last.size() && new.root() != last.root() {
             return Err(Error::Fork { size: new.size() });
         }
@@ -123,9 +129,24 @@ impl Witness {
 
         let origin = new.origin();
         let line = self.signer.cosign(origin, new.size(), new.root(), time)?;
-        let next = own(&kept(note, origin, &line), origin, &self.vkey)?;
+        let next = own(&self.kept(note, &line), origin, &self.vkey)?;
         self.state.save(next)?;
         Ok(line)
+    }
+
+    /// The note with the pinned log keys' lines, which were just verified, and `line`.
+    fn kept(&self, note: &str, line: &str) -> String {
+        let (body, signatures) = note.split_once("\n\n").unwrap_or((note, ""));
+        let mut out = format!("{body}\n\n");
+        for signature in signatures.lines() {
+            let signer = signer_of(signature);
+            if self.log.iter().any(|k| signer == Some((k.name(), k.id()))) {
+                out.push_str(signature);
+                out.push('\n');
+            }
+        }
+        out.push_str(line);
+        out
     }
 }
 
@@ -139,7 +160,7 @@ fn identity<'a>(name: &str, key: SigningKey, log: &'a [Vkey]) -> Result<(Signer,
             .iter()
             .any(|own| log.iter().any(|k| k.key_bytes() == own.key_bytes()))
     {
-        return Err(Error::Invalid("a witness needs its own name and key"));
+        return Err(Error::Argument("a witness needs its own name and key"));
     }
     let [vkey, _] = keys;
     Ok((signer, vkey, origin))
@@ -150,27 +171,12 @@ fn own(note: &str, origin: &str, vkey: &Vkey) -> Result<Checkpoint> {
     Checkpoint::authenticate(note, origin, &[], std::slice::from_ref(vkey), 1)
 }
 
-/// The note with only the log's own signature lines, whatever their algorithm, and `line`.
-fn kept(note: &str, origin: &str, line: &str) -> String {
-    let (body, signatures) = note.split_once("\n\n").unwrap_or((note, ""));
-    let mut out = format!("{body}\n\n");
-    for signature in signatures.lines() {
-        let name = signature.split(' ').nth(1);
-        if name == Some(origin) {
-            out.push_str(signature);
-            out.push('\n');
-        }
-    }
-    out.push_str(line);
-    out
-}
-
-/// A zero time in a cosignature disclaims that the checkpoint is the latest one seen.
-fn clock(time: u64) -> Result<u64> {
-    if time == 0 {
-        return Err(Error::Invalid("a witness needs a clock after 1970"));
-    }
-    Ok(time)
+/// The name and key ID of a signature line.
+fn signer_of(line: &str) -> Option<(&str, [u8; 4])> {
+    let (name, encoded) = line.strip_prefix("— ")?.split_once(' ')?;
+    // Eight characters hold the four bytes and more, whatever follows.
+    let head = BASE64.decode(encoded.get(..8)?).ok()?;
+    Some((name, *head.first_chunk()?))
 }
 
 fn parse(request: &str) -> Result<(u64, ConsistencyProof, &str)> {
@@ -229,7 +235,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_clock_before_1970_signs_nothing() {
+    fn a_clock_that_goes_back_signs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let log = Signer::new("log.example", SigningKey::from_bytes(&[1; 32])).unwrap();
         let key = SigningKey::from_bytes(&[2; 32]);
@@ -239,10 +245,19 @@ mod tests {
         tree.append(b"one");
         let note = Checkpoint::sign(&log, 1, tree.root(1).unwrap(), 5).unwrap();
         let request = tree.witness_request(0, &note).unwrap();
-        assert!(witness.cosign_at(&request, 0).is_err());
-        assert_eq!(witness.latest().size(), 0);
-        witness.cosign_at(&request, 1).unwrap();
-        assert_eq!(witness.latest().witnessed_at(), Some(1));
+        let created = witness.latest().witnessed_at().unwrap();
+        for behind in [0, created - 1] {
+            assert!(matches!(
+                witness.cosign_at(&request, behind),
+                Err(Error::Argument(_))
+            ));
+            assert_eq!(witness.latest().size(), 0);
+        }
+        witness.cosign_at(&request, created).unwrap();
+        // Cosigning the same checkpoint again renews its time.
+        let again = tree.witness_request(1, &note).unwrap();
+        witness.cosign_at(&again, created + 9).unwrap();
+        assert_eq!(witness.latest().witnessed_at(), Some(created + 9));
         assert!(format!("{witness:?}").contains("w.example"));
     }
 }

@@ -1,5 +1,5 @@
 +++
-title = "Keep personal data out of the audit log"
+title = "Erase personal data from an audit log"
 description = "Store sensitive bytes in a separate spool. A salted reference lets you erase the spool entry while keeping the journal verifiable."
 weight = 60
 [extra]
@@ -27,5 +27,6 @@ still verifies and `get` returns `None`.
 ## Where can copies remain?
 
 Check backups, filesystem snapshots and any application state that retained
-the original bytes. For versioned buckets, disable versioning on the spool
-prefix or expire old versions separately.
+the original bytes, including the state you give to [`prune`](@/docs/journal.md#prune).
+For versioned buckets, disable versioning on the spool prefix or expire old versions
+separately.

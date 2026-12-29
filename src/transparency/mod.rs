@@ -91,7 +91,6 @@
 //! # Ok(()) }
 //! ```
 
-mod fields;
 mod note;
 mod proof;
 mod publisher;
@@ -101,8 +100,8 @@ mod vkey;
 mod witness;
 
 use crate::Journal;
-pub use fields::MAX_JSON_MEMBERS;
-pub(crate) use fields::record_leaf;
+pub use crate::fields::MAX_JSON_MEMBERS;
+use crate::fields::record_leaf;
 pub use note::{Checkpoint, MAX_NOTE_BYTES};
 pub use proof::{MAX_PROOF_BYTES, proof_note};
 pub use publisher::Publisher;
@@ -114,14 +113,18 @@ pub use witness::{MAX_REQUEST_BYTES, Witness};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Error {
-    /// Input or trust policy failed validation.
+    /// The evidence does not hold: a note, proof, request or record that is malformed,
+    /// or not what a trusted key signed.
     Invalid(&'static str),
+    /// The call cannot be answered as asked: a position outside the tree, an unusable name,
+    /// key or quorum. It says nothing about the evidence.
+    Argument(&'static str),
     /// A record copy differs from the logged record: the JSON Pointers of the fields it
-    /// changed or added, and how many logged fields it lacks.
+    /// changed or added, and how many fewer fields it has.
     Altered {
         /// Changed or added fields of the copy, in its order (`/time`, `/json/amount`).
         fields: Vec<String>,
-        /// Logged fields the copy does not have.
+        /// How many fewer fields the copy has: at least so many were removed.
         missing: usize,
     },
     /// The witness request starts from another size than the last checkpoint cosigned.
@@ -136,6 +139,12 @@ pub enum Error {
         /// The size both checkpoints claim.
         size: u64,
     },
+    /// The proof reaches into records dropped by pruning. Proofs work for the records
+    /// after `seq` and between sizes from `seq` on.
+    Pruned {
+        /// The last dropped record.
+        seq: u64,
+    },
     /// Reopen the publisher or witness after an uncertain storage outcome.
     PublicationUncertain,
     /// Journal, publisher or witness storage failed.
@@ -148,7 +157,11 @@ impl std::fmt::Display for Error {
             Self::PublicationUncertain => {
                 f.write_str("checkpoint write failed, reopen the publisher or witness")
             }
-            Self::Invalid(reason) => f.write_str(reason),
+            Self::Invalid(reason) | Self::Argument(reason) => f.write_str(reason),
+            Self::Pruned { seq } => write!(
+                f,
+                "records up to {seq} were pruned: no proof reaches before size {seq}"
+            ),
             Self::Conflict { cosigned } => write!(
                 f,
                 "the witness last cosigned size {cosigned}: make the request from there"
@@ -182,7 +195,10 @@ impl std::error::Error for Error {
 }
 impl From<crate::Error> for Error {
     fn from(error: crate::Error) -> Self {
-        Self::Journal(error)
+        match error {
+            crate::Error::Pruned { seq } => Self::Pruned { seq },
+            error => Self::Journal(error),
+        }
     }
 }
 impl From<std::io::Error> for Error {
@@ -261,12 +277,12 @@ impl Checkpoint {
 }
 
 macro_rules! journal_tree {
-    ($journal:ty) => {
+    ($journal:ty, $tree:expr, $settle:expr) => {
         impl $journal {
             /// The tree of all accepted lines, including signatures and outcomes.
             #[must_use]
             pub fn tree(&self) -> &Tree {
-                &self.tree
+                $tree(self)
             }
 
             /// Prove membership at a historical size.
@@ -274,7 +290,7 @@ macro_rules! journal_tree {
             /// # Errors
             /// Rejects positions outside the accepted prefix.
             pub fn inclusion_proof(&self, seq: u64, size: u64) -> Result<InclusionProof> {
-                self.tree.inclusion_proof(seq, size)
+                self.tree().inclusion_proof(seq, size)
             }
 
             /// Prove growth between two accepted sizes.
@@ -282,7 +298,7 @@ macro_rules! journal_tree {
             /// # Errors
             /// Rejects decreasing or unavailable sizes.
             pub fn consistency_proof(&self, old: u64, new: u64) -> Result<ConsistencyProof> {
-                self.tree.consistency_proof(old, new)
+                self.tree().consistency_proof(old, new)
             }
 
             /// Persist a signed checkpoint of the accepted head before returning it.
@@ -290,14 +306,19 @@ macro_rules! journal_tree {
             /// # Errors
             /// Refuses a rollback, divergent prefix or failed publication.
             pub fn checkpoint(&self, publisher: &mut Publisher) -> Result<Checkpoint> {
-                publisher.checkpoint(&self.tree)
+                $settle(self)?;
+                publisher.checkpoint(self.tree())
             }
         }
     };
 }
-journal_tree!(Journal);
+journal_tree!(Journal, Journal::tree_ref, Journal::settle_disk);
 #[cfg(feature = "object-store")]
-journal_tree!(crate::object::ObjectJournal);
+journal_tree!(
+    crate::object::ObjectJournal,
+    crate::object::ObjectJournal::tree_ref,
+    |_: &_| Ok::<(), Error>(())
+);
 
 impl Journal {
     /// A C2SP detached proof of record `seq` at `checkpoint`, carrying the record's field
@@ -310,7 +331,7 @@ impl Journal {
     /// Rejects positions outside the checkpoint and checkpoints of another history.
     pub fn tlog_proof(&self, seq: u64, checkpoint: &Checkpoint) -> Result<String> {
         let line = self.record(seq)?.into_line()?;
-        self.tree.record_proof(seq, checkpoint, &line)
+        self.tree().record_proof(seq, checkpoint, &line)
     }
 }
 
@@ -323,7 +344,7 @@ impl crate::object::ObjectJournal {
     /// failed reads.
     pub async fn tlog_proof(&self, seq: u64, checkpoint: &Checkpoint) -> Result<String> {
         let line = self.record(seq).await?.into_line()?;
-        self.tree.record_proof(seq, checkpoint, &line)
+        self.tree().record_proof(seq, checkpoint, &line)
     }
 }
 

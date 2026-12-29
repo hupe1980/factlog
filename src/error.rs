@@ -83,6 +83,20 @@ pub enum Error {
         /// The journal's head sequence.
         head: u64,
     },
+    /// The records up to `seq` were pruned. Load [`latest_snapshot`], which holds the state
+    /// there, and read on from its sequence.
+    ///
+    /// [`latest_snapshot`]: crate::Journal::latest_snapshot
+    Pruned {
+        /// The last dropped record.
+        seq: u64,
+    },
+    /// A record that still owes a delivery cannot be pruned: settle it first, or prune
+    /// before `seq`.
+    Owing {
+        /// The oldest record that owes one.
+        seq: u64,
+    },
     /// A kind must be 1 to 128 bytes of `A-Z a-z 0-9 . _ : / -`.
     InvalidKind(String),
     /// Kinds starting with `factlog.` are written only by factlog itself.
@@ -104,15 +118,16 @@ pub enum Error {
         /// The limit in bytes.
         limit: usize,
     },
-    /// Another writer took over this journal: it wrote `segment`. This handle never writes
-    /// again; stop, or reopen to take over in turn.
+    /// Another writer took over this object journal: it wrote `segment`. This handle never
+    /// writes again; stop, or reopen to take over in turn.
     Deposed {
         /// The segment the other writer holds.
         segment: u64,
     },
     /// An object journal has no remaining writer term or segment slot.
     Exhausted,
-    /// Other writers kept claiming the journal while this one tried to open it.
+    /// Other writers kept claiming or pruning the object journal while this handle tried to
+    /// open or refresh it. Try again.
     Busy,
     /// This Raft node is not the leader; append on the leader (if one is known).
     NotLeader {
@@ -133,9 +148,24 @@ pub enum Error {
     Raft(String),
     /// The store lacks something factlog needs to stay safe, so the journal is not opened.
     Unsupported(&'static str),
-    /// An error from the object store.
+    /// An error from the object store. A write that returns it wrote nothing.
     #[cfg(feature = "object-store")]
     Store(object_store::Error),
+    /// The store failed during a write and has not said since whether the batch is in the
+    /// journal. Do not append it again yet:
+    /// [`refresh`](crate::object::ObjectJournal::refresh) finds out, and returns a head
+    /// that includes the batch or does not.
+    #[cfg(feature = "object-store")]
+    InDoubt(object_store::Error),
+    /// The store failed while a spool entry was written, so its bytes may be there. Erase
+    /// the entry, or they stay without a record that names them.
+    #[cfg(feature = "object-store")]
+    SpoolInDoubt {
+        /// The entry the write was for.
+        entry: SpoolRef,
+        /// What the store said.
+        source: object_store::Error,
+    },
     /// A value could not be serialized to JSON, or a body could not be deserialized.
     Json(serde_json::Error),
     /// The clock is before 1970 or after 9999.
@@ -238,6 +268,14 @@ impl fmt::Display for Error {
             Error::OutOfRange { seq, head } => {
                 write!(f, "record {seq} is beyond the head ({head})")
             }
+            Error::Pruned { seq } => write!(
+                f,
+                "records up to {seq} were pruned: start from the newest snapshot"
+            ),
+            Error::Owing { seq } => write!(
+                f,
+                "record {seq} still owes a delivery: settle it, or prune before it"
+            ),
             Error::InvalidKind(kind) => write!(
                 f,
                 "invalid kind {kind:?}: use 1 to 128 bytes of A-Z a-z 0-9 . _ : / -"
@@ -285,6 +323,16 @@ impl fmt::Display for Error {
             ),
             #[cfg(feature = "object-store")]
             Error::Store(e) => write!(f, "store: {e}"),
+            #[cfg(feature = "object-store")]
+            Error::InDoubt(e) => write!(
+                f,
+                "the store failed during the write, which may have landed; refresh the journal to find out: {e}"
+            ),
+            #[cfg(feature = "object-store")]
+            Error::SpoolInDoubt { entry, source } => write!(
+                f,
+                "the store failed while writing spool entry {entry}, which may be there; erase it: {source}"
+            ),
             Error::Json(e) => write!(f, "json: {e}"),
             Error::Clock => f.write_str("the clock is outside 1970..9999"),
             Error::SpoolCorrupt(r) => write!(f, "spool entry {r} does not match its reference"),
@@ -302,7 +350,7 @@ impl std::error::Error for Error {
             Error::Io { source, .. } => Some(source),
             Error::Json(e) => Some(e),
             #[cfg(feature = "object-store")]
-            Error::Store(e) => Some(e),
+            Error::Store(e) | Error::InDoubt(e) | Error::SpoolInDoubt { source: e, .. } => Some(e),
             _ => None,
         }
     }
@@ -345,6 +393,11 @@ pub enum Reason {
     /// A `factlog.` kind that is not an outcome, an outcome with an obligation, or an
     /// outcome whose body is not `{"seq":N,"to":"…"}`.
     Reserved,
+    /// The first line is not a valid base.
+    Base,
+    /// The journal starts after its first record, and no record in the accepted part
+    /// confirms that its writer cut it there with this base.
+    Unconfirmed,
     /// An outcome settles a delivery that is not owed.
     NotOwed,
     /// A signature record whose signature does not verify against the key it names.
@@ -387,6 +440,10 @@ impl fmt::Display for Reason {
             Reason::Untrusted => f.write_str("signed by a key that is not trusted"),
             Reason::Unsigned => {
                 f.write_str("records after the last signature (not written by a trusted writer)")
+            }
+            Reason::Base => f.write_str("the first line is not a valid base of a pruned journal"),
+            Reason::Unconfirmed => {
+                f.write_str("the journal was cut here, and no accepted record confirms it")
             }
             Reason::NotOwed => f.write_str("an outcome for a delivery that is not owed"),
             Reason::SegmentTooLarge { number } => write!(

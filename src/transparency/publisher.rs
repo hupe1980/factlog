@@ -26,7 +26,7 @@ impl Publisher {
     /// Rejects existing directories, invalid origins and storage failures.
     pub fn create(dir: impl AsRef<Path>, origin: &str, key: SigningKey) -> Result<Self> {
         let signer = Signer::new(origin, key)?;
-        let empty = Checkpoint::sign(&signer, 0, Digest::of(&[]), now())?;
+        let empty = Checkpoint::sign(&signer, 0, Digest::of(&[]), now()?)?;
         let state = State::create(dir, empty)?;
         Ok(Self { signer, state })
     }
@@ -84,15 +84,18 @@ impl Publisher {
         if size == self.latest().size() {
             return Ok(self.latest().clone());
         }
-        let next = Checkpoint::sign(&self.signer, size, root, now())?;
+        let next = Checkpoint::sign(&self.signer, size, root, now()?)?;
         self.state.save(next.clone())?;
         Ok(next)
     }
 }
 
-/// Seconds since the Unix epoch for the ML-DSA-44 timestamp; 0 for a clock before 1970.
-pub(super) fn now() -> u64 {
+/// Seconds since the Unix epoch for a timestamp. Zero would disclaim it.
+pub(super) fn now() -> Result<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .ok()
+        .map(|since| since.as_secs())
+        .filter(|seconds| *seconds > 0)
+        .ok_or(Error::Journal(crate::Error::Clock))
 }

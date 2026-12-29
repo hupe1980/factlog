@@ -1,5 +1,5 @@
 +++
-title = "How hash chains detect changes"
+title = "How a hash chain makes an audit log tamper-evident"
 description = "See how SHA-256 links, published heads and Ed25519 signatures expose changed records and missing history."
 weight = 20
 [extra]
@@ -49,6 +49,10 @@ Your service folds records into its state on start. A
 [snapshot](@/docs/journal.md#snapshots) stores your folded state at a head, so a start
 replays only what follows it. A snapshot is a cache: the journal stays the record.
 
+When old records are no longer needed, [prune](@/docs/journal.md#prune) them: your state
+takes their place in the first line of the journal, and a record in the chain confirms that
+the writer did it. What follows verifies as before.
+
 ## One writer, three ways to fail over
 
 | | File | Object store | Raft group |
@@ -63,7 +67,7 @@ create-only conditional write decides the one writer; in a Raft group, openraft 
 
 ## Personal data and erasure
 
-A journal is never rewritten, so a name or an e-mail address in a record would outlive
+A record is never changed, so a name or an e-mail address in a record would outlive
 any request to erase it. factlog keeps such bytes in a **spool** beside the journal and
 puts a salted reference in the record. Erasing the entry leaves a journal that still
 verifies and still proves what was decided. See [Personal data](@/docs/personal-data.md).

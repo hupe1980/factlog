@@ -288,10 +288,20 @@ fn failed_publish_requires_reopen() {
     assert_eq!(fs::read_to_string(target).unwrap(), next.as_str());
 }
 
+/// The evidence was refused.
 fn failed(args: &[&str]) -> String {
+    exits(args, 1)
+}
+
+/// Nothing was judged: the caller's own keys, ranges or files are unusable.
+fn misused(args: &[&str]) -> String {
+    exits(args, 2)
+}
+
+fn exits(args: &[&str], code: i32) -> String {
     let output = cli(args, None);
     assert_eq!(output.stdout, b"", "{args:?}");
-    assert_eq!(output.status.code(), Some(1), "{args:?}");
+    assert_eq!(output.status.code(), Some(code), "{args:?}");
     String::from_utf8(output.stderr).unwrap()
 }
 
@@ -419,10 +429,10 @@ fn offline_cli_pins_either_vkey() {
         &first[..first.len() - 4],
     ] {
         fs::write(f("ed.vkey"), bad).unwrap();
-        failed(&["verify-checkpoint", &f("ed.vkey"), &f("new")]);
+        misused(&["verify-checkpoint", &f("ed.vkey"), &f("new")]);
     }
     fs::write(f("ed.vkey"), vec![b'x'; 64 * 1024 + 1]).unwrap();
-    failed(&["verify-checkpoint", &f("ed.vkey"), &f("new")]);
+    misused(&["verify-checkpoint", &f("ed.vkey"), &f("new")]);
     fs::write(
         f("record.tlog-proof"),
         vec![b'x'; factlog::transparency::MAX_PROOF_BYTES + 1],
@@ -509,7 +519,7 @@ fn altered(log: &Journal, trusted: &Checkpoint, seq: u64, copy: &str) -> (Vec<St
     }
 }
 
-/// Every record member of every record, edited alone, is named exactly (SC-001, SR-004).
+/// Every record member of every record, edited alone, is named exactly.
 #[test]
 fn each_record_member_is_named() {
     let (_dir, log, trusted) = tamper_fixture();
@@ -571,7 +581,7 @@ fn each_record_member_is_named() {
     ));
 }
 
-/// Top-level JSON members are named, escaped, added, removed and capped (SC-001, SR-004).
+/// Top-level JSON members are named, escaped, added, removed and capped.
 #[test]
 fn json_members_are_named() {
     let (_dir, log, trusted) = tamper_fixture();
@@ -597,6 +607,12 @@ fn json_members_are_named() {
     );
     assert_eq!(named(4, "\"k64\":64", "\"k64\":0").0, pointers(&["/json"]));
     assert_eq!(named(5, "[1,2]", "[1,3]").0, pointers(&["/json"]));
+    // Crossing the limit either way names the body, not members that never changed.
+    assert_eq!(
+        named(3, "\"k63\":63", "\"k63\":63,\"k64\":64"),
+        (pointers(&["/json"]), 0)
+    );
+    assert_eq!(named(4, ",\"k64\":64", ""), (pointers(&["/json"]), 0));
     // A tree-only proof has no field list: a mismatch names nothing.
     let plain = log.tree().tlog_proof(2, &trusted).unwrap();
     let copy = line_of(&log, 2).replace("[1,2]", "[1,3]");
@@ -765,7 +781,7 @@ fn witness_follows_a_growing_log() {
             .iter()
             .all(|l| BASE64.decode(l).unwrap().len() == 32)
     );
-    // Any log line survives in the state, lines of strangers do not.
+    // The pinned keys' lines survive in the state, all others do not.
     let last = log.grow([8]);
     let stranger = format!("{}— other.example AAAAAAAA\n", last.as_str());
     let noisy = log
@@ -775,7 +791,51 @@ fn witness_follows_a_growing_log() {
         .replace(last.as_str(), &stranger);
     let line = witness.cosign(&noisy).unwrap();
     let saved = fs::read_to_string(state.join("latest.note")).unwrap();
-    assert_eq!(saved, format!("{}{line}", last.as_str()));
+    let kept = last
+        .as_str()
+        .lines()
+        .filter(|l| !l.starts_with('—') || *l == log_line(&last, &trust[0]))
+        .fold(String::new(), |note, l| note + l + "\n");
+    assert_eq!(saved, format!("{kept}{line}"));
+}
+
+/// The signature line `key` wrote on `note`.
+fn log_line<'a>(note: &'a Checkpoint, key: &Vkey) -> &'a str {
+    note.as_str()
+        .lines()
+        .find(|l| {
+            let one = format!("{}\n\n{l}\n", note.as_str().split_once("\n\n").unwrap().0);
+            Checkpoint::verify(&one, std::slice::from_ref(key)).is_ok()
+        })
+        .unwrap()
+}
+
+/// A crash while the state directory is made leaves no directory of that name.
+#[test]
+fn state_appears_whole_or_not_at_all() {
+    let log = Log::new();
+    let (state, key, witness) = log.witness();
+    drop(witness);
+    // What an interrupted replacement leaves is gone after the next open.
+    let names = |dir: &std::path::Path| {
+        let mut names = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let clean = names(&state);
+    fs::write(state.join(".tmp-00112233aabbccdd"), "half").unwrap();
+    let trust = vkeys(&log.key);
+    drop(Witness::open(&state, "w.example", key.clone(), &trust).unwrap());
+    assert_eq!(names(&state), clean);
+    // A directory with no note was never a state: neither open nor create takes it.
+    let half = log.dir.path().join("half");
+    fs::create_dir(&half).unwrap();
+    assert!(Witness::open(&half, "w.example", key.clone(), &trust).is_err());
+    assert!(Witness::create(&half, "w.example", key, &trust).is_err());
+    assert_eq!(names(&half), Vec::<String>::new());
 }
 
 #[test]
@@ -959,7 +1019,7 @@ fn requests_need_a_checkpoint_of_this_history() {
     assert!(short.witness_request(0, &first).is_err());
 }
 
-/// Request, cosign and verify: three commands from a checkpoint to a quorum (SC-004).
+/// Request, cosign and verify: three commands from a checkpoint to a quorum.
 #[test]
 fn witness_cli() {
     let dir = tempfile::tempdir().unwrap();
@@ -996,7 +1056,7 @@ fn witness_cli() {
 
     // The same request again starts too early; the message says where to start.
     let again = cli(&cosign, Some(&key));
-    assert_eq!((again.status.code(), again.stdout.len()), (Some(1), 0));
+    assert_eq!((again.status.code(), again.stdout.len()), (Some(2), 0));
     assert!(String::from_utf8_lossy(&again.stderr).contains("last cosigned size 3"));
 }
 
@@ -1011,7 +1071,7 @@ fn a_quorum_can_be_required_to_be_recent() {
     let hour = [&policy[..], &["--max-age", "3600"]].concat();
     let verify = ["verify-checkpoint", &trust, &old];
     ok(&[&verify[..], &policy].concat(), None);
-    assert!(failed(&[&verify[..], &hour].concat()).contains("older than --max-age"));
+    assert!(failed(&[&verify[..], &hour].concat()).contains("the witness quorum is too old"));
 
     fs::create_dir(f("j")).unwrap();
     fs::copy(vector("intact.jsonl"), f("j/journal.jsonl")).unwrap();

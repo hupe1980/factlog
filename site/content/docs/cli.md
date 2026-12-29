@@ -72,18 +72,22 @@ factlog verify - --json --strict --key "$PUBLIC_KEY" --head "$PUBLISHED_HEAD" < 
 
 For a parsed command, `--json` writes one newline-terminated object to stdout.
 Version 1 includes `version`, `verdict` (`pass`, `fail`, `error`), `reason`,
-`accepted_head`, `signed_head`, `trusted_signature`, `unsigned_records` and
-`dropped_bytes`. Heads use `seq:digest`. Unavailable heads and counts are null.
+`accepted_head`, `pruned_head`, `signed_head`, `trusted_signature`, `unsigned_records` and
+`dropped_bytes`. `pruned_head` is the last record the writer [pruned](@/docs/journal.md#prune).
+Heads use `seq:digest`. Unavailable heads and counts are null.
 A failed check has no accepted head. Only a successful keyed check can report
 `trusted_signature: true`. Reasons are `ok`, `unsigned`, `incomplete`, `untrusted`,
-`broken`, `truncated`, `forked`, `extended` and `io`. A valid extension fails only an exact check. Reports omit paths, record contents and
-keys. Usage errors go to stderr. Check the exit code even if output is incomplete.
+`broken`, `unconfirmed`, `truncated`, `forked`, `extended`, `pruned` and `io`. A valid
+extension fails only an exact check. `unconfirmed` means that the first records are missing
+and no accepted record says that the writer dropped them. `pruned` means that the head you
+gave is older than the first record kept: compare a newer one. Reports omit paths, record
+contents and keys. Usage errors go to stderr. Check the exit code even if output is incomplete.
 
 | Exit code | Means |
 |---|---|
 | 0 | accepted prefix or complete input, as requested |
 | 1 | integrity, signature, completeness or published-head check failed |
-| 2 | usage or I/O error |
+| 2 | nothing was judged: usage or I/O error, or a head older than the pruned records |
 
 To export outstanding deliveries from a validated backup, run
 
@@ -114,6 +118,10 @@ echo "head $n:$prev"
 # Read JSON bodies in place.
 jq -c 'select(.json) | .json' journal.jsonl
 ```
+
+In a [pruned journal](@/docs/format.md#pruned-journals), line 1 is the base: start with
+`prev` set to its `digest`, continue at line 2, and compare the SHA-256 of line 1 with the
+`base` in the `factlog.pruned` record.
 
 The full rules are in the [record format](@/docs/format.md), with test vectors for other
 implementations.

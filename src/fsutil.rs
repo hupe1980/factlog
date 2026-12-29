@@ -2,8 +2,9 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Creates `dir` and missing parents, owner-only on Unix. Existing directories are kept.
@@ -22,6 +23,53 @@ pub(crate) fn private() -> OpenOptions {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options
+}
+
+/// Reads a file from an offset of its own, beside other readers and the writer. It keeps
+/// reading the file it opened when another one takes its name.
+pub(crate) struct ReadFrom {
+    file: Arc<File>,
+    at: u64,
+}
+
+impl ReadFrom {
+    pub(crate) fn new(file: &Arc<File>, at: u64) -> Self {
+        Self {
+            file: Arc::clone(file),
+            at,
+        }
+    }
+}
+
+impl Read for ReadFrom {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(&*self.file, buf, self.at)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, self.at)?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
+/// Writes `buf` at `offset`.
+pub(crate) fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    std::os::unix::fs::FileExt::write_all_at(file, buf, offset)?;
+    #[cfg(windows)]
+    {
+        let mut at = offset;
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let n = std::os::windows::fs::FileExt::seek_write(file, rest, at)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            rest = &rest[n..];
+            at += n as u64;
+        }
+    }
+    Ok(())
 }
 
 /// Makes a directory's entries durable. A no-op where directories cannot be synced.
@@ -79,6 +127,54 @@ impl Drop for TempPath {
     fn drop(&mut self) {
         if !self.published {
             let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// A directory under a temporary name until it is complete.
+#[cfg(feature = "transparency")]
+pub(crate) struct TempDir {
+    path: PathBuf,
+    published: bool,
+}
+
+#[cfg(feature = "transparency")]
+impl TempDir {
+    pub(crate) fn create(parent: &Path) -> io::Result<Self> {
+        let mut random = [0u8; TEMP_BYTES];
+        getrandom::fill(&mut random).map_err(io::Error::other)?;
+        let mut name = TEMP_PREFIX.as_bytes().to_vec();
+        crate::digest::push_hex(&mut name, &random);
+        let path = parent.join(String::from_utf8_lossy(&name).as_ref());
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&path)?;
+        Ok(Self {
+            path,
+            published: false,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Gives the directory its name. `target` must not exist, or be an empty directory.
+    pub(crate) fn publish(mut self, target: &Path) -> io::Result<()> {
+        fs::rename(&self.path, target)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "transparency")]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if !self.published {
+            // Created here, under a random name nobody else uses.
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 }

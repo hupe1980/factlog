@@ -101,14 +101,10 @@ async fn main() -> Result<(), factlog::Error> {
     node.set_voters(voters, Duration::from_secs(10)).await?;
     println!("voters now {:?}", node.status().voters);
 
-    let size = node.snapshot_size()?;
-    println!(
-        "recovery at {} needs {} message bytes",
-        size.head, size.message_bytes
-    );
+    println!("a new node receives {} bytes", node.size_bytes()?);
 
     // Finish a finite pass even if the group keeps writing.
-    let replay = node.replay_after(0)?;
+    let replay = node.records_after(0)?;
     let through = replay.head();
     for record in replay {
         println!("  replay {}", record?.seq());
@@ -116,6 +112,10 @@ async fn main() -> Result<(), factlog::Error> {
     // Only checkpoint after every record was processed successfully.
     let at = node.snapshot(through.seq, b"what the service folded")?;
     println!("node {next} stored its state at {at}");
+
+    // The journal need not grow for ever: drop what the state already holds.
+    node.prune(1, b"the state after record 1").await?;
+    println!("pruned to {} on every node", node.pruned()?);
 
     for node in nodes.iter().chain([&fresh]) {
         node.shutdown().await?;

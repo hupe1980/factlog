@@ -1,34 +1,19 @@
 +++
-title = "Transactional outbox and delivery retries"
+title = "Transactional outbox in Rust, without a database"
 description = "Record a decision and its pending deliveries in one append. Resume after a restart and deduplicate retries by delivery ID."
 weight = 40
 [extra]
 nav = "Owed deliveries (outbox)"
 +++
 
-## The dual-write problem
+## What is a transactional outbox?
 
-A service decides something, saves it, and must tell another system: send an e-mail,
-post to a ledger, notify a partner. Save first and crash before sending, and the message
-is lost. Send first and crash before saving, and the receiver acted on a decision that
-does not exist. This is the classic dual write; the usual cure is a *transactional
-outbox*: store the message in the same transaction as the decision, and deliver it later.
+A service that saves a decision and then notifies another system can crash in between: the
+message is lost, or the receiver acts on a decision that was never saved. A transactional
+outbox stores the message in the same write as the decision and delivers it later.
 
-factlog builds the outbox into the journal: **a fact names the deliveries it owes, in its
-own record**. The decision and the obligation are one write, so there is no moment where
-one exists without the other.
-
-## What counts as the same delivery?
-
-Keep the `Owed` value until the receiver confirms delivery. Both `Delivered` and
-`Abandoned` must match the outstanding sequence, destination and delivery ID.
-The ID binds the original record digest to the destination. A replica with identical
-history can use the same receipt after failover. A different record at the same
-position cannot settle it.
-
-`settle_all` preserves input order. One missing, duplicated or mismatched delivery
-rejects the whole batch. Raft checks again in committed order, so only one racing
-settlement can write an outcome. Refresh `owed()` before retrying.
+In factlog **a fact names the deliveries it owes, in its own record**, so neither exists
+without the other.
 
 ## Owe, deliver, settle
 
@@ -62,6 +47,18 @@ last call arrived. So delivery is **at least once**, and the receiver deduplicat
 `owed.id()`: the SHA-256 of the owing record's digest and the destination. It is the same
 on every instance, after every restart, in every copy of the journal; send it as an
 `Idempotency-Key`.
+
+## What counts as the same delivery?
+
+Keep the `Owed` value until the receiver confirms delivery. Both `Delivered` and
+`Abandoned` must match the outstanding sequence, destination and delivery ID.
+The ID binds the original record digest to the destination. A replica with identical
+history can use the same receipt after failover. A different record at the same
+position cannot settle it.
+
+`settle_all` preserves input order. One missing, duplicated or mismatched delivery
+rejects the whole batch. Raft checks again in committed order, so only one racing
+settlement can write an outcome. Refresh `owed()` before retrying.
 
 ## The queue is the journal
 

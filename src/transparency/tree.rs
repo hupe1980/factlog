@@ -3,37 +3,37 @@
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 
 use super::{Error, Result};
-use crate::Digest;
-
-pub(super) fn leaf(line: &[u8]) -> Digest {
-    Digest::from_bytes(
-        Sha256::new()
-            .chain_update([0])
-            .chain_update(line)
-            .finalize()
-            .into(),
-    )
-}
-
-fn node(left: Digest, right: Digest) -> Digest {
-    Digest::from_bytes(
-        Sha256::new()
-            .chain_update([1])
-            .chain_update(left.as_bytes())
-            .chain_update(right.as_bytes())
-            .finalize()
-            .into(),
-    )
-}
+use crate::{Digest, base::node, fields::leaf};
 
 /// Incremental SHA-256 tree retaining all complete subtrees for historical proofs.
 /// Stores fewer than two hashes per leaf. No record contents are retained.
+///
+/// The tree of a pruned journal starts at the cut: roots and proofs for smaller sizes and
+/// dropped records are [`Error::Pruned`], all others are the same as before.
 #[derive(Clone, Debug, Default)]
 pub struct Tree {
-    levels: Vec<Vec<Digest>>,
+    levels: Vec<Level>,
+    /// Leaves dropped by pruning.
+    pruned: u64,
+}
+
+/// The complete subtrees of one height, without the ones pruning dropped.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Level {
+    dropped: usize,
+    nodes: Vec<Digest>,
+}
+
+impl Level {
+    fn len(&self) -> usize {
+        self.dropped + self.nodes.len()
+    }
+
+    fn get(&self, index: usize) -> Option<Digest> {
+        self.nodes.get(index.checked_sub(self.dropped)?).copied()
+    }
 }
 
 impl Tree {
@@ -44,33 +44,91 @@ impl Tree {
         self.push(leaf(bytes));
     }
 
+    /// A tree of `size` pruned leaves, from the roots of its complete subtrees.
+    pub(crate) fn from_frontier(size: u64, roots: &[Digest]) -> Self {
+        let Ok(count) = usize::try_from(size) else {
+            return Self::default();
+        };
+        let mut roots = roots.iter().rev();
+        let levels = (0..usize::BITS - count.leading_zeros())
+            .map(|height| {
+                let len = count >> height;
+                let nodes: Vec<Digest> = if len % 2 == 1 {
+                    roots.next().copied().into_iter().collect()
+                } else {
+                    Vec::new()
+                };
+                Level {
+                    dropped: len - nodes.len(),
+                    nodes,
+                }
+            })
+            .collect();
+        Self {
+            levels,
+            pruned: size,
+        }
+    }
+
+    /// Drops what no proof at or after `size` needs.
+    pub(crate) fn prune(&mut self, size: u64) {
+        let Ok(count) = usize::try_from(size.min(self.size())) else {
+            return;
+        };
+        for (height, level) in self.levels.iter_mut().enumerate() {
+            let len = count >> height;
+            let from = (len - len % 2).saturating_sub(level.dropped);
+            level.nodes.drain(..from);
+            level.nodes.shrink_to_fit();
+            level.dropped += from;
+        }
+        self.pruned = self.pruned.max(count as u64);
+    }
+
     /// The leaf hash at a one-based position.
     pub(crate) fn leaf(&self, seq: u64) -> Result<Digest> {
+        self.retained(seq)?;
         seq.checked_sub(1)
             .and_then(|i| usize::try_from(i).ok())
-            .and_then(|i| self.levels.first()?.get(i).copied())
-            .ok_or(Error::Invalid("sequence outside tree"))
+            .and_then(|i| self.levels.first()?.get(i))
+            .ok_or(Error::Argument("sequence outside tree"))
+    }
+
+    fn retained(&self, seq: u64) -> Result<()> {
+        if (1..=self.pruned).contains(&seq) {
+            return Err(Error::Pruned { seq: self.pruned });
+        }
+        Ok(())
     }
 
     /// Append a leaf hash computed elsewhere (a journal record's field leaf).
     pub(crate) fn push(&mut self, mut hash: Digest) {
         for level in &mut self.levels {
-            level.push(hash);
+            let left = level.nodes.last().copied();
+            level.nodes.push(hash);
             if level.len() % 2 == 1 {
                 return;
             }
-            hash = node(level[level.len() - 2], hash);
+            // An odd length keeps its last node through every prune.
+            if let Some(left) = left {
+                hash = node(left, hash);
+            }
         }
-        self.levels.push(vec![hash]);
+        self.levels.push(Level {
+            dropped: 0,
+            nodes: vec![hash],
+        });
     }
 
     pub(crate) fn truncate(&mut self, size: u64) {
-        if let Ok(mut count) = usize::try_from(size) {
+        if let Ok(mut count) = usize::try_from(size.max(self.pruned)) {
             for level in &mut self.levels {
-                level.truncate(count);
+                level.nodes.truncate(count.saturating_sub(level.dropped));
                 count >>= 1;
             }
-            self.levels.retain(|level| !level.is_empty());
+            while self.levels.last().is_some_and(|level| level.len() == 0) {
+                self.levels.pop();
+            }
         }
     }
 
@@ -83,11 +141,18 @@ impl Tree {
     /// Write a compact index of consecutive raw 32-byte leaf hashes.
     ///
     /// # Errors
-    /// Propagates write and flush errors.
+    /// Refuses a pruned tree, which lacks the first leaves. Propagates write and flush
+    /// errors.
     pub fn write_index(&self, writer: impl Write) -> io::Result<()> {
+        if self.pruned > 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a pruned tree has no complete leaf index",
+            ));
+        }
         let mut writer = BufWriter::new(writer);
         if let Some(leaves) = self.levels.first() {
-            for hash in leaves {
+            for hash in &leaves.nodes {
                 writer.write_all(hash.as_bytes())?;
             }
         }
@@ -112,9 +177,9 @@ impl Tree {
 
     fn count(&self, size: u64) -> Result<usize> {
         if size > self.size() {
-            return Err(Error::Invalid("size beyond tree"));
+            return Err(Error::Argument("size beyond tree"));
         }
-        usize::try_from(size).map_err(|_| Error::Invalid("invalid tree size"))
+        usize::try_from(size).map_err(|_| Error::Argument("invalid tree size"))
     }
 
     /// Root of the first `size` leaves. The empty root is SHA-256 of no bytes.
@@ -125,19 +190,24 @@ impl Tree {
         if size == 0 {
             return Ok(Digest::of(&[]));
         }
-        Ok(self.range(0, self.count(size)?))
+        self.range(0, self.count(size)?)
     }
 
     // Only the ragged right edge needs hashing. Each complete subtree is aligned.
-    fn range(&self, start: usize, len: usize) -> Digest {
+    // A missing one was dropped by pruning.
+    fn range(&self, start: usize, len: usize) -> Result<Digest> {
         let level = len.ilog2();
-        let left = self.levels[level as usize][start >> level];
+        let left = self
+            .levels
+            .get(level as usize)
+            .and_then(|nodes| nodes.get(start >> level))
+            .ok_or(Error::Pruned { seq: self.pruned })?;
         let width = 1 << level;
-        if width == len {
+        Ok(if width == len {
             left
         } else {
-            node(left, self.range(start + width, len - width))
-        }
+            node(left, self.range(start + width, len - width)?)
+        })
     }
 
     /// Prove inclusion of the one-based leaf position at a historical size.
@@ -146,10 +216,11 @@ impl Tree {
     /// Requires `1 <= seq <= size <= self.size()`.
     pub fn inclusion_proof(&self, seq: u64, size: u64) -> Result<InclusionProof> {
         if seq == 0 || seq > size {
-            return Err(Error::Invalid("sequence outside tree"));
+            return Err(Error::Argument("sequence outside tree"));
         }
+        self.retained(seq)?;
         let mut proof = Vec::new();
-        self.path(0, self.count(size)?, self.count(seq)? - 1, 1, &mut proof);
+        self.path(0, self.count(size)?, self.count(seq)? - 1, 1, &mut proof)?;
         Ok(InclusionProof(proof))
     }
 
@@ -162,7 +233,7 @@ impl Tree {
         let size = self.count(new)?;
         let prefix = self.count(old)?;
         if prefix > size {
-            return Err(Error::Invalid("decreasing tree size"));
+            return Err(Error::Argument("decreasing tree size"));
         }
         let mut proof = Vec::new();
         if prefix != 0 && prefix != size {
@@ -170,26 +241,34 @@ impl Tree {
             // If it is the entire prefix, its hash is already known.
             let width = 1 << prefix.trailing_zeros();
             if prefix != width {
-                proof.push(self.range(prefix - width, width));
+                proof.push(self.range(prefix - width, width)?);
             }
-            self.path(0, size, prefix - width, width, &mut proof);
+            self.path(0, size, prefix - width, width, &mut proof)?;
         }
         Ok(ConsistencyProof(proof))
     }
 
     // Collect sibling hashes on the way back from the target subtree.
-    fn path(&self, start: usize, len: usize, target: usize, width: usize, out: &mut Vec<Digest>) {
+    fn path(
+        &self,
+        start: usize,
+        len: usize,
+        target: usize,
+        width: usize,
+        out: &mut Vec<Digest>,
+    ) -> Result<()> {
         if len == width {
-            return;
+            return Ok(());
         }
         let split = 1 << (len - 1).ilog2();
         if target < start + split {
-            self.path(start, split, target, width, out);
-            out.push(self.range(start + split, len - split));
+            self.path(start, split, target, width, out)?;
+            out.push(self.range(start + split, len - split)?);
         } else {
-            self.path(start + split, len - split, target, width, out);
-            out.push(self.range(start, split));
+            self.path(start + split, len - split, target, width, out)?;
+            out.push(self.range(start, split)?);
         }
+        Ok(())
     }
 }
 
@@ -384,6 +463,67 @@ mod tests {
                 proof.verify(old, size, first, root).unwrap();
                 assert!(proof.verify(old, size, Digest::ZERO, root).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn pruning_keeps_every_proof_at_or_after_the_cut() {
+        let full = |size: u64| {
+            let mut tree = Tree::default();
+            for seq in 1..=size {
+                tree.append(&seq.to_be_bytes());
+            }
+            tree
+        };
+        for cut in 1_u64..=33 {
+            let mut frontier = crate::base::Frontier::default();
+            for seq in 1..=cut {
+                frontier.push(leaf(&seq.to_be_bytes()));
+            }
+            // Pruned in two steps, and rebuilt from the frontier.
+            let mut pruned = full(cut + 9);
+            pruned.prune(cut / 2);
+            pruned.prune(cut);
+            let mut rebuilt = Tree::from_frontier(cut, &frontier.roots);
+            for seq in cut + 1..=cut + 9 {
+                rebuilt.append(&seq.to_be_bytes());
+            }
+            let mut whole = full(cut + 9);
+            for size in 40..=70 {
+                for tree in [&mut whole, &mut pruned, &mut rebuilt] {
+                    while tree.size() < size {
+                        tree.append(&(tree.size() + 1).to_be_bytes());
+                    }
+                }
+            }
+            for tree in [&pruned, &rebuilt] {
+                for size in cut..=whole.size() {
+                    assert_eq!(tree.root(size).unwrap(), whole.root(size).unwrap());
+                    for seq in cut + 1..=size {
+                        assert_eq!(
+                            tree.inclusion_proof(seq, size).unwrap(),
+                            whole.inclusion_proof(seq, size).unwrap()
+                        );
+                    }
+                    for old in cut..=size {
+                        assert_eq!(
+                            tree.consistency_proof(old, size).unwrap(),
+                            whole.consistency_proof(old, size).unwrap()
+                        );
+                    }
+                }
+                assert!(matches!(
+                    tree.inclusion_proof(cut, whole.size()),
+                    Err(Error::Pruned { seq }) if seq == cut
+                ));
+                assert!(tree.write_index(Vec::new()).is_err());
+            }
+            pruned.truncate(cut + 1);
+            assert_eq!(pruned.root(cut + 1).unwrap(), whole.root(cut + 1).unwrap());
+            pruned.truncate(cut);
+            assert_eq!(pruned.root(cut).unwrap(), whole.root(cut).unwrap());
+            pruned.append(&(cut + 1).to_be_bytes());
+            assert_eq!(pruned.root(cut + 1).unwrap(), whole.root(cut + 1).unwrap());
         }
     }
 

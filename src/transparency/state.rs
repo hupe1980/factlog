@@ -24,16 +24,15 @@ impl State {
     /// A new directory holding `first`. The parent must exist, the directory must not.
     pub(super) fn create(dir: impl AsRef<Path>, first: Checkpoint) -> Result<Self> {
         let dir = std::path::absolute(dir)?;
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700).create(&dir)?;
-        #[cfg(not(unix))]
-        fs::create_dir(&dir)?;
+        if fs::symlink_metadata(&dir).is_ok() {
+            return Err(crate::Error::AlreadyExists(dir).into());
+        }
+        let parent = dir.parent().unwrap_or(Path::new("."));
+        // The directory appears with its note in it, so a crash never leaves half of one.
+        let draft = fsutil::TempDir::create(parent)?;
+        fsutil::write_atomic(draft.path(), LATEST, &[first.as_str().as_bytes()])?;
+        draft.publish(&dir)?;
         let lock = crate::journal::lock(&dir)?;
-        fsutil::write_atomic(&dir, LATEST, &[first.as_str().as_bytes()])?;
-        let parent = dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
         fsutil::sync_dir(parent)?;
         Ok(Self {
             dir,
@@ -60,6 +59,7 @@ impl State {
             .take(MAX_NOTE_BYTES as u64 + 1)
             .read_to_string(&mut note)?;
         let latest = authenticate(&note)?;
+        fsutil::remove_temp_files(&dir)?;
         // A previous replacement may have succeeded before a directory sync failed.
         fsutil::sync_dir(&dir)?;
         Ok(Self {

@@ -115,7 +115,6 @@ async fn run(id: u64) {
             while node.status().purged.unwrap_or_default() < 6 {
                 sleep(Duration::from_millis(20)).await;
             }
-            assert!(node.snapshot_size().unwrap().fits_in(LIMIT));
             fs::write("purged", []).unwrap();
         }
         while node.head().seq < 18 {

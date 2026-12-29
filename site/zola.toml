@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/factlog"
 title = "factlog · Tamper-evident audit log for Rust"
-description = "Tamper-evident audit log for Rust: verify SHA-256 hash chains, prove single records offline and detect forked logs with post-quantum checkpoints and witnesses."
+description = "Tamper-evident audit log for Rust: SHA-256 hash chain, offline Merkle proofs, post-quantum checkpoints, S3 failover, Raft replication and pruning."
 default_language = "en"
 compile_sass = false
 minify_html = true
@@ -26,5 +26,5 @@ include_content = true
 repo = "https://github.com/hupe1980/factlog"
 crate = "https://crates.io/crates/factlog"
 api = "https://docs.rs/factlog"
-version = "0.8.0"
+version = "0.9.0"
 msrv = "1.89"

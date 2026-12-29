@@ -3,10 +3,11 @@
 // openraft's network factory is async; creating a client does not wait for anything.
 #![allow(clippy::unused_async_trait_impl)]
 
-use std::{future::Future, io, sync::Arc};
+use std::{future::Future, io, sync::Arc, time::Duration};
 
 use openraft::{
-    alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf},
+    EntryPayload,
+    alias::{EntryOf, LogIdOf, SnapshotOf, VoteOf},
     error::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable},
     impls::BasicNode,
     network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2},
@@ -17,10 +18,24 @@ use openraft::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::TypeConfig;
+use super::{
+    TypeConfig,
+    transfer::{CHUNK, Transfer},
+};
 
-/// The largest message a node handles, in bytes (1 GiB): snapshots carry whole journals.
-pub const MAX_MESSAGE_BYTES: usize = 1 << 30;
+/// The largest message a node sends or handles, in bytes (32 MiB). Longer snapshots and
+/// backlogs travel in several messages; a batch must fit in one.
+pub const MAX_MESSAGE_BYTES: usize = 32 << 20;
+
+/// The room a batch leaves for the rest of its message.
+const ENVELOPE: usize = 64 << 10;
+
+/// The largest batch the log takes, as encoded.
+pub(super) const MAX_BATCH_BYTES: usize = MAX_MESSAGE_BYTES - ENVELOPE;
+
+/// How often one snapshot chunk is sent before the transfer fails, and the first pause.
+const ATTEMPTS: u32 = 5;
+const PAUSE: Duration = Duration::from_millis(200);
 
 /// Moves bytes between the nodes of a group; you implement it with what you run (HTTP,
 /// gRPC, a message bus). Pass what arrives to [`RaftJournal::handle`](super::RaftJournal::handle)
@@ -45,11 +60,12 @@ pub trait Transport: Send + Sync + 'static {
 pub(crate) enum Request {
     Append(AppendEntriesRequest<TypeConfig>),
     Vote(VoteRequest<TypeConfig>),
+    /// Whether a vote would be granted, asked before standing for election.
+    PreVote(VoteRequest<TypeConfig>),
+    /// `\n` and the snapshot's bytes from `offset` on follow the request.
     Snapshot {
-        vote: VoteOf<TypeConfig>,
-        meta: SnapshotMetaOf<TypeConfig>,
-        head: crate::Head,
-        len: u64,
+        transfer: Transfer,
+        offset: u64,
     },
     /// A follower asks the leader for a read index (openraft's `ReadIndex`).
     ReadIndex,
@@ -88,6 +104,8 @@ impl From<WireAppend> for AppendResult<TypeConfig> {
 pub(crate) enum Response {
     Append(WireAppend),
     Vote(VoteResponse<TypeConfig>),
+    /// The offset of the snapshot chunk wanted next; its length while it is installed.
+    More(u64),
     Snapshot(SnapshotResponse<TypeConfig>),
     /// The log index a reader must have applied to see everything committed.
     ReadIndex(u64),
@@ -95,7 +113,8 @@ pub(crate) enum Response {
 }
 
 impl Request {
-    pub(crate) fn decode(bytes: &[u8]) -> Result<Request, String> {
+    /// The request, and the snapshot chunk that came with it.
+    pub(crate) fn decode(bytes: &[u8]) -> Result<(Request, &[u8]), String> {
         if bytes.len() > MAX_MESSAGE_BYTES {
             return Err(format!(
                 "message of {} bytes exceeds the limit",
@@ -108,20 +127,31 @@ impl Request {
             .ok_or("empty Raft message")?
             .map_err(|e| format!("not a factlog raft message: {e}"))?;
         let tail = &bytes[values.byte_offset()..];
-        match &request {
-            Self::Snapshot { len, .. } => {
-                if tail
-                    .strip_prefix(b"\n")
-                    .is_none_or(|body| body.len() as u64 != *len)
-                {
-                    return Err("invalid snapshot length or delimiter".into());
-                }
-            }
-            _ if !tail.is_empty() => return Err("unexpected trailing data".into()),
-            _ => {}
-        }
-        Ok(request)
+        let chunk = match &request {
+            Self::Snapshot { .. } => tail
+                .strip_prefix(b"\n")
+                .ok_or("a snapshot request without its delimiter")?,
+            _ if tail.is_empty() => tail,
+            _ => return Err("unexpected trailing data".into()),
+        };
+        Ok((request, chunk))
     }
+}
+
+/// Keeps the first entries that fit in one message, and at least one.
+fn fit(entries: &mut Vec<EntryOf<TypeConfig>>, limit: usize) {
+    let mut size = 0;
+    let fitting = entries
+        .iter()
+        .take_while(|entry| {
+            size += match &entry.payload {
+                EntryPayload::Normal(batch) => batch.encoded_len(),
+                other => encode(other).len(),
+            };
+            size <= limit
+        })
+        .count();
+    entries.truncate(fitting.max(1));
 }
 
 pub(crate) fn encode(value: &impl Serialize) -> Vec<u8> {
@@ -180,9 +210,11 @@ impl<T: Transport> RaftNetworkV2<TypeConfig> for Client<T> {
 
     async fn append_entries(
         &mut self,
-        rpc: AppendEntriesRequest<TypeConfig>,
+        mut rpc: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        // The answer names the last entry sent, so openraft goes on from there.
+        fit(&mut rpc.entries, MAX_BATCH_BYTES);
         match self.call(&Request::Append(rpc)).await? {
             Response::Append(result) => Ok(result.into()),
             other => Err(unexpected(&other)),
@@ -200,6 +232,17 @@ impl<T: Transport> RaftNetworkV2<TypeConfig> for Client<T> {
         }
     }
 
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<TypeConfig>,
+        _option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        match self.call(&Request::PreVote(rpc)).await? {
+            Response::Vote(result) => Ok(result),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     async fn full_snapshot(
         &mut self,
         vote: VoteOf<TypeConfig>,
@@ -207,206 +250,135 @@ impl<T: Transport> RaftNetworkV2<TypeConfig> for Client<T> {
         cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let transfer = async {
-            let message = encode_image(vote, snapshot)
-                .await
-                .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
-            self.send(message).await
+        use futures_util::future::{Either, select};
+        let transfer = Transfer {
+            vote,
+            meta: snapshot.meta,
+            head: snapshot.snapshot.head,
+            len: snapshot.snapshot.len,
         };
-        let result =
-            match futures_util::future::select(std::pin::pin!(cancel), std::pin::pin!(transfer))
-                .await
-            {
-                futures_util::future::Either::Left((closed, _)) => {
-                    return Err(StreamingError::Closed(closed));
-                }
-                futures_util::future::Either::Right((result, _)) => result,
-            };
-        match result {
-            Ok(Response::Snapshot(result)) => Ok(result),
-            Ok(other) => Err(StreamingError::Network(NetworkError::new(
-                &io::Error::other(match other {
-                    Response::Error(e) => e,
-                    _ => "an answer to another request".into(),
-                }),
-            ))),
-            Err(RPCError::Unreachable(e)) => Err(StreamingError::Unreachable(e)),
-            Err(e) => Err(StreamingError::Network(NetworkError::new(&e))),
+        let sending = self.send_snapshot(transfer, snapshot.snapshot);
+        match select(std::pin::pin!(cancel), std::pin::pin!(sending)).await {
+            Either::Left((closed, _)) => Err(StreamingError::Closed(closed)),
+            Either::Right((Ok(response), _)) => Ok(response),
+            Either::Right((Err(RPCError::Unreachable(e)), _)) => {
+                Err(StreamingError::Unreachable(e))
+            }
+            Either::Right((Err(e), _)) => Err(StreamingError::Network(NetworkError::new(&e))),
         }
     }
 }
 
-/// A local sample of the space a full-history snapshot would use now.
-/// Metadata, terms and journal length can change before the next transfer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SnapshotSize {
-    /// Last record included in this sample.
-    pub head: crate::Head,
-    /// Exact bytes of the journal prefix to stage on disk.
-    pub journal_bytes: u64,
-    /// Bytes in one transport message, including the snapshot header.
-    pub message_bytes: u64,
-}
-
-impl SnapshotSize {
-    /// Whether this sample fits both the given transport limit (bytes) and
-    /// [`MAX_MESSAGE_BYTES`]. Exclude any host framing from the available limit.
-    #[must_use]
-    pub fn fits_in(self, transport_limit: usize) -> bool {
-        self.message_bytes <= transport_limit.min(MAX_MESSAGE_BYTES) as u64
+impl<T: Transport> Client<T> {
+    /// Sends chunk after chunk from where the receiver wants to go on, until it installed
+    /// the snapshot. A chunk that fails is sent again a few times.
+    async fn send_snapshot(
+        &self,
+        transfer: Transfer,
+        image: super::store::Image,
+    ) -> Result<SnapshotResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let len = transfer.len;
+        let mut offset = 0;
+        let mut failures = 0;
+        loop {
+            let request = Request::Snapshot {
+                transfer: transfer.clone(),
+                offset,
+            };
+            let mut message = encode(&request);
+            message.push(b'\n');
+            let chunk = image
+                .read(offset, CHUNK)
+                .map_err(|e| RPCError::Network(NetworkError::new(&e)))?;
+            message.extend_from_slice(&chunk);
+            let failed = match self.send(message).await {
+                Ok(Response::Snapshot(response)) => return Ok(response),
+                Ok(Response::More(next)) if next <= len => {
+                    // At the end the receiver is installing; asking again is no failure.
+                    let progress = next > offset || offset == len;
+                    offset = next;
+                    if progress {
+                        failures = 0;
+                        continue;
+                    }
+                    unexpected(&Response::Error("the snapshot makes no progress".into()))
+                }
+                Ok(other) => return Err(unexpected(&other)),
+                Err(e) => e,
+            };
+            failures += 1;
+            if failures == ATTEMPTS {
+                return Err(failed);
+            }
+            tokio::time::sleep(PAUSE * (1 << (failures - 1))).await;
+        }
     }
-}
-
-// One OpenRaft request. The compact header ends in LF and the remaining
-// bytes are the pinned journal, with no second encoding or length prefix.
-pub(super) fn snapshot_header(
-    vote: VoteOf<TypeConfig>,
-    meta: SnapshotMetaOf<TypeConfig>,
-    head: crate::Head,
-    len: u64,
-) -> io::Result<(Vec<u8>, SnapshotSize)> {
-    let mut header = serde_json::to_vec(&Request::Snapshot {
-        vote,
-        meta,
-        head,
-        len,
-    })?;
-    header.push(b'\n');
-    let message_bytes = len
-        .checked_add(header.len() as u64)
-        .ok_or_else(|| io::Error::other("snapshot size overflow"))?;
-    Ok((
-        header,
-        SnapshotSize {
-            head,
-            journal_bytes: len,
-            message_bytes,
-        },
-    ))
-}
-
-pub(super) async fn encode_image(
-    vote: VoteOf<TypeConfig>,
-    snapshot: SnapshotOf<TypeConfig, super::store::Image>,
-) -> io::Result<Vec<u8>> {
-    let mut image = snapshot.snapshot;
-    let (mut message, size) = snapshot_header(vote, snapshot.meta, image.head, image.len)?;
-    if !size.fits_in(MAX_MESSAGE_BYTES) {
-        return Err(io::Error::other(format!(
-            "snapshot needs {} bytes, limit is {MAX_MESSAGE_BYTES}",
-            size.message_bytes
-        )));
-    }
-    let end = usize::try_from(size.message_bytes).map_err(io::Error::other)?;
-    message
-        .try_reserve_exact(end - message.len())
-        .map_err(io::Error::other)?;
-    while message.len() < end {
-        let start = message.len();
-        message.resize(end.min(start + 128 * 1024), 0);
-        image.reader.read_exact(&mut message[start..])?;
-        tokio::task::yield_now().await;
-    }
-    Ok(message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Head, raft::store::Image};
+    use crate::{
+        Head,
+        raft::{Batch, Payload, WireFact},
+    };
+    use openraft::entry::RaftEntry;
 
-    fn vote() -> VoteOf<TypeConfig> {
-        VoteOf::<TypeConfig>::new(1, 1)
-    }
-
-    #[tokio::test]
-    async fn snapshot_capacity_includes_metadata_and_exact_bytes() {
-        for bytes in [vec![], b"{}\n{}\n".to_vec(), vec![42; 129 * 1024]] {
-            let meta = SnapshotMetaOf::<TypeConfig>::default();
-            let head = Head::EMPTY;
-            let (header, size) =
-                snapshot_header(vote(), meta.clone(), head, bytes.len() as u64).unwrap();
-            let image = Image::buffered(bytes.clone(), head);
-            let message = encode_image(
-                vote(),
-                SnapshotOf::<TypeConfig, Image> {
-                    meta,
-                    snapshot: image,
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(size.message_bytes, message.len() as u64);
-            assert_eq!(&message[header.len()..], bytes);
-            assert!(size.fits_in(message.len()));
-            assert!(!size.fits_in(message.len() - 1));
-            assert!(matches!(
-                Request::decode(&message),
-                Ok(Request::Snapshot { .. })
-            ));
-        }
-        let header = |len| {
-            snapshot_header(
-                vote(),
-                SnapshotMetaOf::<TypeConfig>::default(),
-                Head::EMPTY,
-                len,
-            )
-        };
-        assert!(
-            !header(MAX_MESSAGE_BYTES as u64)
-                .unwrap()
-                .1
-                .fits_in(usize::MAX)
+    fn entry(index: u64, size: usize) -> EntryOf<TypeConfig> {
+        let fact = crate::Fact::new("k", vec![7; size]);
+        let id = LogIdOf::<TypeConfig>::new(
+            *VoteOf::<TypeConfig>::new_committed(1, 1).leader_id(),
+            index,
         );
-        assert!(header(u64::MAX).is_err());
-    }
-
-    #[tokio::test]
-    async fn snapshot_preparation_is_interruptible_and_checks_size_first() {
-        use futures_util::FutureExt;
-        // An empty reader would fail immediately if preparation tried to read.
-        let snapshot = |len, bytes| SnapshotOf::<TypeConfig, Image> {
-            meta: SnapshotMetaOf::<TypeConfig>::default(),
-            snapshot: Image {
-                len,
-                ..Image::buffered(bytes, Head::EMPTY)
+        EntryOf::<TypeConfig>::new_normal(
+            id,
+            Batch {
+                time_ms: 0,
+                expected: None,
+                payload: Payload::Entries(vec![WireFact::from_fact(&fact)]),
             },
-        };
-        let oversized = snapshot(MAX_MESSAGE_BYTES as u64, Vec::new());
-        let err = encode_image(vote(), oversized).await.unwrap_err();
-        assert_ne!(err.kind(), io::ErrorKind::UnexpectedEof);
-        // Only the first block exists. Cancellation can win before the next read.
-        let partial = snapshot(256 * 1024, vec![0; 128 * 1024]);
-        assert!(encode_image(vote(), partial).now_or_never().is_none());
+        )
     }
 
     #[test]
-    fn ambiguous_snapshot_boundaries_are_rejected() {
-        let (header, _) = snapshot_header(
-            vote(),
-            SnapshotMetaOf::<TypeConfig>::default(),
-            Head::EMPTY,
-            2,
-        )
-        .unwrap();
-        for suffix in [b"".as_slice(), b"x", b"xyz"] {
-            let mut bytes = header.clone();
-            bytes.extend_from_slice(suffix);
-            assert!(Request::decode(&bytes).is_err());
+    fn a_backlog_is_cut_to_what_fits() {
+        let all: Vec<_> = (0..10).map(|i| entry(i, 100)).collect();
+        let one = match &all[0].payload {
+            EntryPayload::Normal(batch) => batch.encoded_len(),
+            _ => unreachable!(),
+        };
+        // The estimate is never below what is sent.
+        assert!(one + 100 >= encode(&all[0]).len());
+        for (limit, kept) in [(one * 10, 10), (one * 10 - 1, 9), (one, 1), (0, 1)] {
+            let mut entries = all.clone();
+            fit(&mut entries, limit);
+            assert_eq!(entries.len(), kept, "{limit}");
+            assert_eq!(entries[0].log_id, all[0].log_id);
         }
-        let mut legacy: serde_json::Value = serde_json::from_slice(&header).unwrap();
-        let fields = legacy["Snapshot"].as_object_mut().unwrap();
-        fields.remove("len");
-        fields.insert("data".into(), "eHg=".into());
-        assert!(Request::decode(&encode(&legacy)).is_err());
-        let mut missing = header;
-        missing.pop();
-        missing.extend_from_slice(b"xx");
-        assert!(Request::decode(&missing).is_err());
+    }
+
+    #[test]
+    fn only_snapshots_carry_a_chunk() {
+        let snapshot = encode(&Request::Snapshot {
+            transfer: Transfer {
+                vote: VoteOf::<TypeConfig>::new(1, 1),
+                meta: openraft::alias::SnapshotMetaOf::<TypeConfig>::default(),
+                head: Head::EMPTY,
+                len: 2,
+            },
+            offset: 0,
+        });
+        assert!(Request::decode(&snapshot).is_err());
+        let with = |tail: &[u8]| [&snapshot[..], tail].concat();
+        assert!(Request::decode(&with(b"xx")).is_err());
+        for chunk in [&b""[..], b"\n", b"{}"] {
+            let message = with(&[b"\n", chunk].concat());
+            assert_eq!(Request::decode(&message).unwrap().1, chunk);
+        }
         let mut ordinary = encode(&Request::ReadIndex);
         assert!(Request::decode(&ordinary).is_ok());
         ordinary.extend_from_slice(b"\nbody");
         assert!(Request::decode(&ordinary).is_err());
+        assert!(Request::decode(&vec![b' '; MAX_MESSAGE_BYTES + 1]).is_err());
     }
 }

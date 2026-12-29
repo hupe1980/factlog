@@ -9,6 +9,10 @@
 # intact.jsonl. message.sig is a message signature by the test key: its context, message,
 # signed bytes (hex) and signature.
 #
+# pruned.jsonl starts with a base: records 1 to 7 are dropped, record 13 confirms the base and
+# record 14 signs. In pruned-owed.jsonl the base hides a delivery that record 11 settles; in
+# pruned-ahead.jsonl the confirming record names itself.
+#
 # Transparency (feature `transparency`, blessed by the library tests): intact.leaves lists every
 # field of intact.jsonl with its digest, each record's leaf and the tree root. checkpoint.note is
 # a checkpoint of intact.jsonl signed by the test key under log.example, with an Ed25519 (0x01)
@@ -41,3 +45,12 @@ signed.jsonl                    trusted 4    0
 signed-forged-tail.jsonl        ok      5
 signed-forged-tail.jsonl        trusted 4    1
 signed-bad-signature.jsonl      broken  2    signature
+pruned.jsonl                    ok      14
+pruned.jsonl                    trusted 14   0
+pruned-unconfirmed.jsonl        broken  8    unconfirmed
+pruned-without-base.jsonl       broken  1    sequence
+pruned-state.jsonl              broken  8    unconfirmed
+pruned-owed.jsonl               broken  11   notowed
+pruned-term.jsonl               broken  8    term
+pruned-base.jsonl               broken  1    base
+pruned-ahead.jsonl              broken  13   reserved

@@ -69,7 +69,7 @@ pub struct Status {
     /// Last Raft log index included in the local replication snapshot.
     /// This is independent of the application's folded state and record sequence.
     pub snapshot: Option<u64>,
-    /// Last Raft log index purged locally. The journal keeps the entire history.
+    /// Last Raft log index purged locally. That drops no record of the journal.
     pub purged: Option<u64>,
     /// On the leader, every other voter; empty elsewhere.
     pub peers: BTreeMap<u64, Peer>,

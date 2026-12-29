@@ -62,7 +62,8 @@ signatures and witness requests are tested against
 ## How do I verify a record offline?
 
 Preserve the final newline. The CLI prints `ok` on success. A failed check
-exits with status 1. Usage and file errors exit with status 2.
+exits with status 1. Status 2 means that nothing was judged: wrong usage, an unreadable
+file, unusable keys or a position outside the log.
 
 ```sh
 factlog verify-proof log.vkey 3 three.jsonl three.tlog-proof
@@ -96,6 +97,10 @@ factlog verify-consistency log.vkey six.note nine.note growth.proof
 A shorter journal or conflicting prefix stops publication. After a storage
 failure, reopen the publisher. Recover missing state from the latest trusted
 copy. Initializing a new directory loses rollback protection.
+
+A [pruned](@/docs/journal.md#prune) journal still proves every record it holds, and growth
+from any size at or after the cut. Prune no further than the checkpoints your verifiers and
+witnesses hold: growth from an older one returns `Error::Pruned`.
 
 ## How do I detect conflicting views?
 
@@ -147,14 +152,17 @@ contains an honest witness.
 An old checkpoint stays valid forever, so a log could withhold newer records.
 Each cosignature carries the time at which the witness vouched for the
 checkpoint as the latest it knew. `--max-age SECONDS` rejects a note unless the
-whole quorum signed within that time. Cosigning an unchanged log again, from
-its own size, renews the time. In Rust, read `Checkpoint::witnessed_at`.
+whole quorum signed within that time. It also rejects a time more than five minutes
+ahead of your clock. Cosigning an unchanged log again, from its own size, renews the time;
+the latest one counts. In Rust, call `Checkpoint::check_age` or read `Checkpoint::witnessed_at`.
+
+A witness refuses to sign while its clock is behind its last cosignature.
 
 ## Which witness keys count?
 
 A witness file holds witness vkeys: ML-DSA-44 (type 0x06) or Ed25519 (type
-0x04). Each name counts once, whichever of its keys signed. A witness named
-like the log's origin is refused: that name is the log's own. The log's pinned
+0x04). Each name counts once, whichever of its keys signed, and two names must not
+share a key. A witness named like the log's origin is refused: that name is the log's own. The log's pinned
 keys are always required. Every `verify-` command takes `--quorum`;
 `verify-consistency` applies the maximum age to the newer note.
 
@@ -194,6 +202,9 @@ All four methods take a one-based sequence. The first entry is sequence 1
 in Rust and index 0 in a detached proof. `Checkpoint::verify_witnessed` adds
 a witness quorum.
 
+Use `verify_record` and `verify_proof` only for logs of factlog records. For other leaves
+use the `leaf` methods: a leaf is not marked as one kind or the other.
+
 To run a witness, create a `Witness` once per log and answer requests. Transport
 is yours: the request and the returned line are the body and the response of a
 C2SP `add-checkpoint` call.
@@ -205,7 +216,8 @@ fn answer(witness: &mut Witness, request: &str) -> (u16, String) {
     match witness.cosign(request) {
         Ok(line) => (200, line),
         Err(Error::Conflict { cosigned }) => (409, format!("{cosigned}\n")),
-        Err(Error::Journal(_) | Error::PublicationUncertain) => (500, String::new()), // reopen it
+        Err(Error::Journal(_) | Error::Argument(_) | Error::PublicationUncertain) =>
+            (500, String::new()), // our own state or clock: look, then reopen
         Err(refused) => (422, refused.to_string()),
     }
 }
@@ -285,7 +297,7 @@ with `checkpoint.read_index(file)`.
 
 A field leaf costs about 1.5 SHA-256 blocks per field. Measured with
 `cargo run --release --example throughput --features transparency` on a
-laptop, a journal of byte-body records opens with its tree at about 890 000
-records per second, one of seven-member JSON objects at about 580 000.
+laptop, a journal of byte-body records opens with its tree at about 840 000
+records per second, one of seven-member JSON objects at about 560 000.
 Without the feature no tree is built. A witness cosigns in about 9 ms, of which
 8 ms is the durable save, whatever the size of the log.

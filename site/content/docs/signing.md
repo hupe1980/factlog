@@ -1,5 +1,5 @@
 +++
-title = "Sign and verify records with Ed25519"
+title = "Sign audit log records with Ed25519"
 description = "Authenticate journal writers, pin trusted keys and rotate signing keys without losing access to earlier records."
 weight = 50
 [extra]

@@ -60,15 +60,15 @@ raft-tls:
 raft-replay:
     cargo test --release --locked --features raft --test raft replay_under_load -- --ignored --nocapture
 
-# Measure Raft replay and install an 800 MiB snapshot locally (allow 3 GiB disk and 1 GiB RAM).
+# Measure Raft replay, then recover a voter with a journal of more than 3 GiB (needs 15 GiB of disk).
 raft-capacity: raft-replay
-    cargo test --release --locked --features raft --lib snapshot_message_beyond_base64 -- --ignored --nocapture
+    cargo test --release --locked --features raft --test raft recover_a_very_long_journal -- --ignored --nocapture
 
 # Check checkpoints, cosignatures and witness requests against torchwood (needs Go and network).
 interop:
     scripts/interop/run.sh
 
-# Rewrite the test vectors. A diff there is a format change: a new major version.
+# Rewrite the test vectors. A diff in an existing file is a new major version.
 bless:
     FACTLOG_BLESS=1 cargo test --test vectors
     FACTLOG_BLESS=1 cargo test --lib --features transparency transparency
@@ -99,11 +99,11 @@ package:
     cargo package --list
     cargo package
 
-# Compare inline and caller-scheduled chunk creation under simulated store latency
+# Measure appends, merges and an open under simulated store latency
 object-maintenance:
-    cargo test --locked --features object-store --test object maintenance_latency -- --ignored --nocapture
+    cargo test --release --locked --features object-store --test object maintenance_latency -- --ignored --nocapture
 
-# Rehearse a signed stopped-group Raft upgrade and reject damaged storage
+# Restart a stopped signed Raft group and reject damaged storage
 raft-restart:
     cargo test --locked --features raft --test raft_restart
 

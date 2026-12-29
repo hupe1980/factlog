@@ -194,6 +194,8 @@ fn machine(
 ) -> io::Result<ExitCode> {
     let (exit, verdict, reason) = match result {
         Ok(_) => (0, "pass", "ok"),
+        // The published head is too old for this journal: neither confirmed nor refuted.
+        Err(Error::Pruned { .. }) => (2, "error", "pruned"),
         Err(e) if !e.is_integrity() => (2, "error", "io"),
         Err(e) => (
             1,
@@ -208,6 +210,10 @@ fn machine(
                     reason: Reason::Untrusted,
                     ..
                 } => "untrusted",
+                Error::Broken {
+                    reason: Reason::Unconfirmed,
+                    ..
+                } => "unconfirmed",
                 _ => "broken",
             },
         ),
@@ -233,6 +239,7 @@ fn machine(
     let value = serde_json::json!({
         "version":1,"verdict":verdict,"reason":reason,
         "accepted_head":accepted.map(|v|v.head),
+        "pruned_head":accepted.map(|v| v.pruned).filter(|h| *h != Head::EMPTY),
         "signed_head":signed,
         "trusted_signature": trusted && signed.is_some(),
         "unsigned_records":counts.map(|v|v.0),
@@ -266,6 +273,13 @@ fn report(
     let n = verified.head.seq;
     let records = if n == 1 { "record" } else { "records" };
     writeln!(out, "ok: {n} {records}, head {}", verified.head)?;
+    if verified.pruned.seq > 0 {
+        writeln!(
+            out,
+            "note: pruned: the writer dropped the records up to {}",
+            verified.pruned
+        )?;
+    }
     match verified.owed.len() {
         0 => {}
         1 => writeln!(out, "owed: 1 delivery (factlog owed lists it)")?,

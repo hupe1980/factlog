@@ -166,12 +166,15 @@ impl Spool {
     pub fn erase(&self, r: &SpoolRef) -> Result<bool, Error> {
         let dir = self.writable()?;
         let path = dir.join(r.file_name());
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        let existed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(Error::io(path)(e)),
+        };
+        // Also when it is gone already: the erase that removed it may have failed here.
+        match fsutil::sync_dir(dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            result => result.map(|()| existed).map_err(Error::io(dir)),
         }
-        fsutil::sync_dir(dir).map_err(Error::io(dir))?;
-        Ok(true)
     }
 }

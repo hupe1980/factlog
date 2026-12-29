@@ -1,6 +1,6 @@
 +++
 title = "Replicate an audit log with Raft"
-description = "Replicate a journal across three or five voters with openraft. Configure transport, monitor quorum health and recover a node."
+description = "Replicate a tamper-evident Rust audit log across three or five voters with openraft: transport, leadership, pruning and node recovery."
 weight = 80
 [extra]
 nav = "Raft group"
@@ -28,9 +28,10 @@ let head = node.append(Fact::json("seats.granted", &granted)?.owe("mailer")).awa
 On a follower, `append` fails with `Error::NotLeader { leader: Some(2) }`: send it to
 node 2. `node.leader()`, `node.is_leader()` and `node.wait_for_leader(timeout)` help route.
 
-## Restart checks
+## Upgrade or restart a group
 
-Upgrade all voters and learners together. Keep the group stopped while replacing binaries.
+Stop the whole group to upgrade it: nodes of different minor versions do not understand
+each other.
 
 1. Pause writes. Wait for every voter to reach the same head with `catch_up`.
    Save that head outside the group, along with the outstanding delivery IDs.
@@ -173,38 +174,44 @@ A snapshot is the node's own, signed with the group key when the group signs. A 
 one, one from another journal or one no trusted key signed is skipped. Keep `SpoolRef`s in
 the state, never personal bytes: a snapshot outlives the spool's erasure.
 
-Raft also takes snapshots for replication. Those contain the **whole journal**.
-Compacting the Raft log leaves record one available. After `catch_up`, use
-`replay_after(0)` for a finite pass. Use the independent verifier against a
-protected head for an audit. Concatenate the bodies in sequence order to recover an opaque file.
+## Prune
 
-The sender pins a file prefix and encodes it outside the journal lock. Allow staging
-space for a second copy on the receiving filesystem. The receiver checks the chain,
-signature policy, advertised head and existing prefix before replacing the file.
-A failed durability check can require a restart.
-
-### Monitor recovery capacity
-
-A replication snapshot carries the journal bytes once, after a JSON header and
-a newline. The entire message must fit within **1 GiB** and the host transport's
-payload limit. A peer that needs a larger snapshot cannot catch up this way.
-More frequent snapshots do not reduce the size of the full history.
+Without pruning, every node keeps the whole journal, and a new node receives all of it.
+On the leader, drop what your state already holds:
 
 ```rust
-let size = node.snapshot_size()?;
-if !size.fits_in(transport_limit) {
-    eprintln!("recovery at {} needs {} bytes", size.head, size.message_bytes);
+if node.size_bytes()? > 1 << 30 {
+    node.prune(seq, &state_at_seq.to_bytes()).await?;
 }
 ```
 
-Set `transport_limit` to the bytes available to factlog after subtracting host
-framing. Monitor `message_bytes` well before the limit. The calculation uses
-the current journal length and sampled metadata without scanning the journal.
-Votes, membership, snapshot selection and subsequent writes can change the next
-transfer size. Allow memory for a full message per concurrent transfer at each
-end, plus any buffering by the transport. Passing an owned `Vec<u8>` to
-`handle` lets the receiver reuse that buffer. Borrowing a slice adds a copy
-when receiving a snapshot.
+The cut and the state, at most 8 MiB, are one committed entry: once a majority holds it,
+every node drops the same records and keeps the state in their place. Journals stay byte for
+byte identical. A node that was away receives the state and the kept records. The rules are
+[those of a file journal](@/docs/journal.md#prune): nothing owed is dropped, and older
+heads can no longer be checked.
+
+On every node, `latest_snapshot` then returns that state unless the node has a later
+snapshot. A `follow` that has not read past the cut ends with `Error::Pruned`: load
+`latest_snapshot` and follow from its sequence. Prune up to a sequence that every reader
+has passed to avoid that. After `Error::TimedOut`, prune again: it does nothing if the first
+one was committed.
+
+### What a recovering node receives
+
+Raft also takes snapshots for replication. Those are the journal itself, from its first
+kept record. Compacting the Raft log drops no record. After `catch_up`, use
+`replay_after(node.pruned()?.seq)` for a finite pass. Use the independent verifier against a
+protected head for an audit. Concatenate the bodies in sequence order to recover an opaque file.
+
+The journal travels in chunks of **4 MiB**, read from and written to disk, so neither end
+holds it in memory. After a lost message the transfer goes on where it stopped. The
+receiver checks the chain, signature policy, advertised head and its own records before it
+replaces its file. Allow space there for a second copy.
+
+No message exceeds **32 MiB** (`MAX_MESSAGE_BYTES`). An append whose batch would not fit
+fails with `Error::TooLarge`. In a local release build, a new voter received a journal of
+3.2 GB in 3.4 s with a longest message of 4.2 MB (`just raft-capacity`).
 
 ## Bring your own transport
 
@@ -216,8 +223,8 @@ it unchanged. Membership alone does not authenticate a connection.
   the server identity for the intended node and require a client certificate.
 - Map verified identities to the group's allowed node IDs. Reject unknown peers
   before calling `node.handle(body).await`. Keep that endpoint off public routes.
-- Bound request and response sizes before buffering, set deadlines and return
-  transport errors on failure. Allow enough space for the largest recovery snapshot.
+- Refuse messages above `MAX_MESSAGE_BYTES` before buffering them, set deadlines and
+  return transport errors on failure. Encrypted framing may need a little more.
 
 ### Rehearse a fixed group
 
@@ -229,7 +236,7 @@ server name and configured leaf before sending a request. The receiver checks
 the verified client leaf against the group before reading the frame. A fourth
 certificate from the same issuer fails admission.
 
-The test uses one request per connection, an 8 MiB payload cap, at most eight
+The test uses one request per connection, a payload cap, at most eight
 active calls per listener and deadlines for handshake, reading and dispatch.
 Choose limits for your own workload. Check sizes in both directions before
 allocation. A timed-out call may already have reached the group.
@@ -268,14 +275,18 @@ rejected on every node alike with `Error::Rejected`.
   appends fail with `Error::TimedOut` after two election timeouts without a quorum. The
   outcome is unknown, like a lost write, so check or retry with facts your fold recognizes
   twice.
-- **Node restarts.** After the [restart checks](#restart-checks), it rolls the
+- **Node restarts.** After the [startup checks](#upgrade-or-restart-a-group), it rolls the
   journal back to the selected snapshot and reapplies committed entries.
   A stale commit marker can delay replay until the leader confirms progress.
 - **Voter down.** The leader keeps committing with the rest and retries the voter after
   200 ms, doubling to every 30 s. Once the voter answers heartbeats again it catches up
   within a few heartbeats (about 0.2 s measured), whatever the delay.
 - **Node fell behind.** It installs a Raft snapshot from the leader, but only if the bytes
-  verify and extend its own journal: committed history never changes.
+  verify and extend its own journal, or the group pruned past it: committed history never
+  changes.
+- **Voter returns after a partition.** It asks whether it could win before it raises the
+  term, so it does not depose a working leader.
+- **Storage fails.** The node stops and answers with errors. The others go on.
 
 ## Leadership and fencing
 
@@ -329,8 +340,7 @@ for (id, peer) in &status.peers {   // on the leader: reachable, lag, last_ack
 `status.snapshot` gives the last log index in the local replication snapshot.
 `status.purged` gives the last index removed from the local Raft log. Both can
 be absent. If the leader knows a peer matched only through an index below
-`purged`, plan for snapshot transfer and check `snapshot_size()`. An unknown
-match gives no precise recovery estimate.
+`purged`, it needs a snapshot of about `node.size_bytes()`.
 
 These indexes count Raft entries, including membership changes. A single
 entry can write multiple journal records. Use `status.head.seq` for replay
@@ -349,10 +359,15 @@ with `RUST_LOG=info,openraft=warn`. A down voter costs two `WARN` lines per retr
 | `just raft-drill` | Time from leader isolation to the next acknowledged write on a surviving voter |
 | `just raft-tls` | Interrupted snapshot transfer and recovery of a third voter over mutual TLS |
 | `just raft-replay` | First-record latency, 64 MiB replay time and concurrent write latency percentiles |
+| `just raft-capacity` | The same, then a new voter that receives a journal of more than 3 GiB |
 
 Two local three-voter drills measured 612 ms and 630 ms to resume writes with
 50 ms heartbeats and 150–300 ms election timeouts. Repeat on your own hardware
 and network before setting a recovery objective.
+
+On the same laptop, one durable append through three in-process voters takes 5.0 ms at the
+median and 5.3 ms at the 95th percentile. Each node syncs its Raft log once per append;
+the journal follows without a sync of its own, because a restart replays it from the log.
 
 ## Tuning
 

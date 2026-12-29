@@ -4,7 +4,7 @@
 use std::{
     fmt,
     fs::{self, File, TryLockError},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
     time::SystemTime,
@@ -12,16 +12,21 @@ use std::{
 
 use crate::{
     Digest, Error, Fact, Head, Outcome, Owed, PublicKey, Reason, Record, SigningKey, Snapshot,
-    Spool, fsutil,
+    Spool,
+    base::{self, Base, Cut, Fold},
+    fsutil,
+    fsutil::ReadFrom,
     keys::{Signers, Trust},
     ledger::{self, Ledger},
-    record,
+    record::{self, Parsed},
     snapshot::{self, KEEP_SNAPSHOTS},
     time,
-    verify::{self, Chain, Line, LineReader, Replay},
+    verify::{self, Chain, Found, Line, LineReader, Replay},
 };
 
 const JOURNAL: &str = "journal.jsonl";
+/// The next base, until the journal starts at it.
+const NEXT_BASE: &str = "base.next";
 const LOCK: &str = "LOCK";
 const SNAPSHOTS: &str = "snapshots";
 const SPOOL: &str = "spool";
@@ -30,9 +35,9 @@ type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 /// Where a verified record starts, and the first 8 bytes of its digest.
 #[derive(Clone, Copy)]
-struct Entry {
-    offset: u64,
-    tag: [u8; 8],
+pub(crate) struct Entry {
+    pub offset: u64,
+    pub tag: [u8; 8],
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +69,8 @@ pub struct OpenOptions {
     key: Option<SigningKey>,
     trust: Vec<PublicKey>,
     spool: Option<PathBuf>,
+    /// The head to end at: what follows is dropped unread.
+    until: Option<Head>,
 }
 
 impl OpenOptions {
@@ -116,6 +123,13 @@ impl OpenOptions {
     /// opened from bytes, whose spool then finds no entry.
     pub fn spool(mut self, dir: impl Into<PathBuf>) -> Self {
         self.spool = Some(dir.into());
+        self
+    }
+
+    /// End the journal at `head`, whose later records a replicated log writes again.
+    #[cfg(feature = "raft")]
+    pub(crate) fn until(mut self, head: Head) -> Self {
+        self.until = Some(head);
         self
     }
 
@@ -189,6 +203,7 @@ impl fmt::Debug for OpenOptions {
 /// }
 /// # Ok(()) }
 /// ```
+#[cfg_attr(test, allow(clippy::struct_excessive_bools))] // one more injects failures
 pub struct Journal {
     backing: Backing,
     clock: Clock,
@@ -199,7 +214,14 @@ pub struct Journal {
     end: u64,
     #[cfg(feature = "transparency")]
     pub(crate) tree: crate::transparency::Tree,
+    /// The records from the one after `base` on.
     index: Vec<Entry>,
+    /// What stands for the records dropped by pruning.
+    base: Option<Base>,
+    /// The last prune the chain records; the file follows it.
+    cut: Option<Cut>,
+    /// Whether an append waits for the disk. A replicated journal does not: its log does.
+    sync: bool,
     dropped_bytes: u64,
     spool: Spool,
     ledger: Ledger,
@@ -218,7 +240,7 @@ enum Backing {
     /// The chained file in a directory, and the writer's lock.
     Dir {
         dir: PathBuf,
-        file: File,
+        file: Arc<File>,
         _lock: Option<Arc<File>>,
     },
     /// The bytes of a copy: read-only.
@@ -246,6 +268,7 @@ impl Journal {
             key: None,
             trust: Vec::new(),
             spool: None,
+            until: None,
         }
     }
 
@@ -316,6 +339,7 @@ impl Journal {
                 .truncate(false)
                 .open(&path)
         }
+        .map(Arc::new)
         .map_err(Error::io(&path))?;
         if !exists {
             fsutil::sync_dir(dir).map_err(Error::io(dir))?;
@@ -333,14 +357,20 @@ impl Journal {
         }
         let adopt =
             journal.signed_head == Head::EMPTY && journal.key.is_some() && !journal.is_empty();
-        if journal.dropped_bytes > 0 {
+        if let Backing::Dir { file, .. } = &journal.backing {
+            // Also when nothing was dropped: a writer that died before its sync may have
+            // left whole records in the page cache only.
             let end = journal.end;
-            if let Backing::Dir { file, .. } = &journal.backing {
+            let cut = if journal.dropped_bytes > 0 || options.until.is_some() {
                 file.set_len(end)
-                    .and_then(|()| file.sync_data())
-                    .map_err(Error::io(&path))?;
-            }
+            } else {
+                Ok(())
+            };
+            cut.and_then(|()| file.sync_data())
+                .map_err(Error::io(&path))?;
         }
+        fsutil::remove_temp_files(dir).map_err(Error::io(dir))?;
+        journal.finish_prune()?;
         let snapshots = dir.join(SNAPSHOTS);
         for sub in [Some(snapshots.as_path()), journal.spool.dir()]
             .into_iter()
@@ -353,6 +383,23 @@ impl Journal {
             reason: Reason::Malformed("a term below the maximum"),
         })?;
         journal.adopted(adopt)
+    }
+
+    /// Opens a file that is to take the journal's name in `dir` once it is found good.
+    #[cfg(feature = "raft")]
+    pub(crate) fn staged(
+        dir: &Path,
+        file: Arc<File>,
+        options: &OpenOptions,
+        owner: Arc<File>,
+    ) -> Result<Journal, Error> {
+        let backing = Backing::Dir {
+            dir: dir.to_path_buf(),
+            file,
+            _lock: Some(owner),
+        };
+        let spool = options.spool.clone().unwrap_or_else(|| dir.join(SPOOL));
+        Journal::load(backing, options, Some(spool))
     }
 
     /// Verifies the records of `backing` and builds the journal on them. A writer repairs
@@ -371,9 +418,10 @@ impl Journal {
         };
         let (mut replay, mut end, mut dropped_bytes, mut scanned) = match &backing {
             Backing::Dir { dir, file, .. } => {
-                scan_indexed(file, &trust).map_err(|e| with_path(e, &dir.join(JOURNAL)))?
+                scan_indexed(ReadFrom::new(file, 0), &trust, options.until)
+                    .map_err(|e| with_path(e, &dir.join(JOURNAL)))?
             }
-            Backing::Bytes(bytes) => scan_indexed(&bytes[..], &trust)?,
+            Backing::Bytes(bytes) => scan_indexed(&bytes[..], &trust, None)?,
         };
         let signed = replay.seal.is_some();
         if !read_only && signed && options.key.is_none() {
@@ -395,6 +443,13 @@ impl Journal {
         } else {
             0
         };
+        replay.check_base()?;
+        if let Some(head) = options.until.filter(|head| *head != replay.chain.head) {
+            return Err(Error::Broken {
+                seq: head.seq,
+                reason: Reason::Changed,
+            });
+        }
         Ok(Journal {
             backing,
             clock: Arc::clone(&options.clock),
@@ -404,11 +459,14 @@ impl Journal {
             term: replay.chain.term,
             end,
             index: scanned.entries,
+            cut: replay.cut,
+            base: replay.base.take().map(|(base, _)| base),
+            sync: true,
             #[cfg(feature = "transparency")]
             tree: scanned.tree,
             dropped_bytes,
             spool: Spool::new(spool, read_only),
-            ledger: replay.ledger.take().unwrap_or_default(),
+            ledger: std::mem::take(&mut replay.ledger),
             key: if read_only { None } else { options.key.clone() },
             trust,
             signed_head: replay.signed_head(),
@@ -440,7 +498,7 @@ impl Journal {
     /// crash between a batch and its signature, or records no trusted writer wrote).
     #[must_use]
     pub fn unsigned(&self) -> u64 {
-        self.left_out + (self.head.seq - self.signed_head.seq)
+        self.left_out + (self.head.seq - self.signed_head.seq.max(self.pruned().seq))
     }
 
     /// The distinct keys that signed this journal, in order of first signature. Without
@@ -465,10 +523,24 @@ impl Journal {
         self.head
     }
 
-    /// The number of records.
+    /// The number of records appended, dropped ones included.
     #[must_use]
     pub fn len(&self) -> u64 {
         self.head.seq
+    }
+
+    /// The last record dropped by [`prune`](Self::prune): the journal holds the records
+    /// after it. [`Head::EMPTY`] when it holds all.
+    #[must_use]
+    pub fn pruned(&self) -> Head {
+        self.base.as_ref().map_or(Head::EMPTY, |base| base.head)
+    }
+
+    /// The journal's size in bytes, without a scan. Watch it to decide when to
+    /// [`prune`](Self::prune).
+    #[must_use]
+    pub fn size_bytes(&self) -> u64 {
+        self.end
     }
 
     /// Whether the journal holds no record.
@@ -521,6 +593,7 @@ impl Journal {
 
     /// Writes `facts`, and a signature over them when the journal signs (or `seal_only`).
     fn write_batch(&mut self, facts: Vec<Fact>, seal_only: bool) -> Result<Head, Error> {
+        facts.iter().try_for_each(Fact::check)?;
         let now = (self.clock)();
         self.write_at(facts, seal_only, self.term, now)
     }
@@ -535,17 +608,11 @@ impl Journal {
         term: u64,
         time: SystemTime,
     ) -> Result<Head, Error> {
-        self.ledger
-            .check_settles(facts.iter().filter_map(|f| f.settles.as_ref()))?;
+        facts.iter().try_for_each(Fact::check)?;
         self.write_at(facts, false, term, time)
     }
 
-    /// The bytes of verified records.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
-    pub(crate) fn len_bytes(&self) -> u64 {
-        self.end
-    }
-
+    /// Writes checked facts, or a reserved one of the journal's own.
     fn write_at(
         &mut self,
         facts: Vec<Fact>,
@@ -565,7 +632,6 @@ impl Journal {
         let mut effects = Vec::new();
         let mut head = self.head;
         for fact in facts {
-            fact.check()?;
             let start = buf.len();
             let seq = head.seq + 1;
             record::encode(&mut buf, seq, term, &time, &head.digest, &fact);
@@ -610,6 +676,24 @@ impl Journal {
     #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn ledger_ref(&self) -> &Ledger {
         &self.ledger
+    }
+
+    /// Makes what this reader read durable. Its writer may have crashed between a write and
+    /// its sync, and a checkpoint must not cover records a power loss can still take.
+    #[cfg(feature = "transparency")]
+    pub(crate) fn settle_disk(&self) -> Result<(), Error> {
+        match &self.backing {
+            #[cfg(unix)]
+            Backing::Dir { dir, file, .. } if self.read_only => {
+                file.sync_data().map_err(Error::io(dir.join(JOURNAL)))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(feature = "transparency")]
+    pub(crate) fn tree_ref(&self) -> &crate::transparency::Tree {
+        &self.tree
     }
 
     /// The deliveries facts owe and nobody has settled, oldest first.
@@ -663,7 +747,8 @@ impl Journal {
     ///
     /// # Errors
     ///
-    /// [`Error::OutOfRange`] when there is no such record, or a read error.
+    /// [`Error::OutOfRange`] when there is no such record, [`Error::Pruned`] when it was
+    /// dropped, or a read error.
     pub fn record(&self, seq: u64) -> Result<Record, Error> {
         let missing = Error::OutOfRange {
             seq,
@@ -671,6 +756,9 @@ impl Journal {
         };
         if seq == 0 || seq > self.head.seq {
             return Err(missing);
+        }
+        if seq == self.pruned().seq {
+            return Err(Error::Pruned { seq });
         }
         self.records_after(seq - 1)?.next().unwrap_or(Err(missing))
     }
@@ -681,7 +769,7 @@ impl Journal {
         #[cfg(not(test))]
         let fail = false;
         let end = self.end;
-        let Backing::Dir { dir, file, .. } = &mut self.backing else {
+        let Backing::Dir { dir, file, .. } = &self.backing else {
             return Err(Error::ReadOnly);
         };
         if let Err(e) = write_at(file, end, buf, fail) {
@@ -691,6 +779,17 @@ impl Journal {
             }
             return Err(Error::io(dir.join(JOURNAL))(e));
         }
+        if self.sync {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Makes every record durable.
+    pub(crate) fn flush(&mut self) -> Result<(), Error> {
+        let Backing::Dir { dir, file, .. } = &self.backing else {
+            return Err(Error::ReadOnly);
+        };
         if let Err(e) = file.sync_data() {
             // After a failed sync the page cache cannot be trusted; only a reopen can.
             self.poisoned = true;
@@ -699,30 +798,218 @@ impl Journal {
         Ok(())
     }
 
-    /// The records from `offset` on: the file read afresh, or the bytes.
-    fn reader_at(&self, offset: u64) -> Result<Box<dyn Read + '_>, Error> {
-        match &self.backing {
-            Backing::Dir { dir, .. } => {
-                let path = dir.join(JOURNAL);
-                let mut file = File::open(&path).map_err(Error::io(&path))?;
-                file.seek(SeekFrom::Start(offset))
-                    .map_err(Error::io(&path))?;
-                Ok(Box::new(file))
+    /// Appends without waiting for the disk, for a caller that can apply again whatever
+    /// was not [flushed](Self::flush).
+    #[cfg(feature = "raft")]
+    pub(crate) fn defer_sync(&mut self) {
+        self.sync = false;
+    }
+
+    /// Drops the records up to `seq` for good. `state` is your fold of them: it takes their
+    /// place in the journal, and [`latest_snapshot`](Self::latest_snapshot) returns it when
+    /// there is no later snapshot. Archive a copy of the journal first if you need them.
+    ///
+    /// The records after `seq` keep their bytes, and heads published at or after it still
+    /// check. The journal records the prune, so a reader can tell it from a cut by someone
+    /// else. Merkle proofs then reach back to size `seq`: prune no further than the
+    /// checkpoints your verifiers and witnesses hold.
+    ///
+    /// The state outlives spool erasure: keep [`SpoolRef`](crate::SpoolRef)s in it, never the
+    /// personal bytes themselves. It holds at most [`MAX_BODY_BYTES`](crate::MAX_BODY_BYTES);
+    /// keep a larger one in a file of your own and its digest here.
+    ///
+    /// ```
+    /// # fn main() -> Result<(), factlog::Error> {
+    /// # let dir = tempfile::tempdir()?;
+    /// # let mut journal = factlog::Journal::create(dir.path())?;
+    /// use factlog::Fact;
+    ///
+    /// for n in 1..=100u64 {
+    ///     journal.append(Fact::json("n", &n)?)?;
+    /// }
+    /// let sum: u64 = (1..=90).sum(); // the state after record 90
+    /// journal.prune(90, &sum.to_be_bytes())?;
+    ///
+    /// let snapshot = journal.latest_snapshot()?.expect("the state given to prune");
+    /// assert_eq!(snapshot.seq(), 90);
+    /// assert_eq!(journal.records_after(snapshot.seq())?.count(), 11); // and the prune itself
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Owing`] when a record up to `seq` still owes a delivery, [`Error::Pruned`]
+    /// when `seq` is before an earlier prune, [`Error::OutOfRange`], [`Error::TooLarge`], else
+    /// as [`append`](Self::append); nothing is dropped then. An [`Error::Io`] after the prune
+    /// was recorded leaves the journal complete, and the next writer drops the records.
+    pub fn prune(&mut self, seq: u64, state: &[u8]) -> Result<Head, Error> {
+        let now = (self.clock)();
+        self.record_prune(seq, state, self.term, now)?;
+        self.finish_prune()?;
+        Ok(self.head)
+    }
+
+    /// Whether pruning up to `seq` drops anything, or why it must not.
+    pub(crate) fn prunable(&self, seq: u64) -> Result<bool, Error> {
+        base::prunable(seq, self.cut, self.pruned(), self.head, &self.ledger)
+    }
+
+    /// Appends the record that announces a prune, once its base is durable beside the
+    /// journal. Decides by the journal's records alone, as every replica must.
+    pub(crate) fn record_prune(
+        &mut self,
+        seq: u64,
+        state: &[u8],
+        term: u64,
+        now: SystemTime,
+    ) -> Result<Head, Error> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if self.poisoned {
+            return Err(Error::Poisoned);
+        }
+        if !self.prunable(seq)? {
+            return Ok(self.head);
+        }
+        let line = self.base_at(seq, state)?.encode()?;
+        let Backing::Dir { dir, .. } = &self.backing else {
+            return Err(Error::ReadOnly);
+        };
+        if let Some(cut) = self.cut.filter(|cut| cut.seq == seq) {
+            // Announced before, but the file could not follow: only its own base can help.
+            if cut.base == Digest::of(&line) {
+                fsutil::write_atomic(dir, NEXT_BASE, &[&line]).map_err(Error::io(dir))?;
             }
-            Backing::Bytes(bytes) => Ok(Box::new(
+            return Ok(self.head);
+        }
+        let body = base::pruned_body(seq, &Digest::of(&line));
+        fsutil::write_atomic(dir, NEXT_BASE, &[&line]).map_err(Error::io(dir))?;
+        self.write_at(
+            vec![Fact::reserved(base::PRUNED, body.clone())],
+            false,
+            term,
+            now,
+        )?;
+        let at = self.head.seq - u64::from(self.key.is_some());
+        self.cut = base::parse_pruned(body.as_bytes(), at, term);
+        self.flush()?;
+        Ok(self.head)
+    }
+
+    /// What stands for the records up to `seq`, from reading them once more.
+    fn base_at(&self, seq: u64, state: &[u8]) -> Result<Base, Error> {
+        let mut fold = Fold::new(self.base.as_ref());
+        let mut cursor = self.cursor_after(self.pruned().seq)?;
+        while cursor.seq() < seq {
+            fold.add(&mut cursor, self.head, |seq| self.tag(seq))?;
+        }
+        Ok(fold.finish(state))
+    }
+
+    /// Makes the file follow the last recorded prune: a new file with the base and the
+    /// records after it takes the journal's name. Does nothing when it already does.
+    pub(crate) fn finish_prune(&mut self) -> Result<(), Error> {
+        let Backing::Dir { dir, file, .. } = &self.backing else {
+            return Ok(());
+        };
+        let (next, snapshots) = (dir.join(NEXT_BASE), dir.join(SNAPSHOTS));
+        let line = match fs::read(&next) {
+            Ok(line) => line,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::io(&next)(e)),
+        };
+        let wanted = self
+            .cut
+            .filter(|cut| cut.seq > self.pruned().seq && cut.base == Digest::of(&line));
+        if let Some(cut) = wanted {
+            let base = Base::parse(&line).map_err(|reason| Error::Broken { seq: 1, reason })?;
+            let kept = usize::try_from(cut.seq - self.pruned().seq).unwrap_or(usize::MAX);
+            let from = self.index.get(kept).map_or(self.end, |entry| entry.offset);
+            let (temp, mut new) = fsutil::TempPath::create(dir).map_err(Error::io(dir))?;
+            io::Write::write_all(&mut new, &line)
+                .and_then(|()| {
+                    let rest = ReadFrom::new(file, from).take(self.end - from);
+                    io::copy(&mut io::BufReader::with_capacity(1 << 18, rest), &mut new)
+                })
+                .and_then(|copied| {
+                    if copied == self.end - from {
+                        new.sync_all()
+                    } else {
+                        Err(io::ErrorKind::UnexpectedEof.into())
+                    }
+                })
+                .map_err(Error::io(dir))?;
+            temp.publish(&dir.join(JOURNAL)).map_err(Error::io(dir))?;
+            let synced = fsutil::sync_dir(dir).map_err(Error::io(dir));
+            let start = line.len() as u64;
+            self.index.drain(..kept);
+            self.index.shrink_to_fit();
+            for entry in &mut self.index {
+                entry.offset = entry.offset - from + start;
+            }
+            self.end = self.end - from + start;
+            self.base = Some(base);
+            #[cfg(feature = "transparency")]
+            self.tree.prune(cut.seq);
+            if let Backing::Dir { file, .. } = &mut self.backing {
+                *file = Arc::new(new);
+            }
+            if synced.is_err() {
+                // Until the directory is durable a crash could bring the old file back.
+                self.poisoned = true;
+                return synced;
+            }
+        }
+        // Older snapshots stand for dropped records. What cannot be removed here is no
+        // harm: no reader accepts it, and the next writer tries again.
+        let pruned = self.pruned().seq;
+        let stale = snapshot_files(&snapshots).unwrap_or_default();
+        let kept = stale
+            .iter()
+            .filter(|(seq, _)| *seq < pruned)
+            .filter(|(_, path)| fs::remove_file(path).is_err())
+            .count();
+        if kept == 0 {
+            let _ = fs::remove_file(&next);
+        }
+        Ok(())
+    }
+
+    /// The records from `offset` on: the file this journal opened, or the bytes.
+    fn reader_at(&self, offset: u64) -> Box<dyn Read + Send + Sync + '_> {
+        match &self.backing {
+            Backing::Dir { file, .. } => Box::new(ReadFrom::new(file, offset)),
+            Backing::Bytes(bytes) => Box::new(
                 usize::try_from(offset)
                     .ok()
                     .and_then(|at| bytes.get(at..))
                     .unwrap_or_default(),
-            )),
+            ),
         }
+    }
+
+    /// Refuses a sequence outside `pruned..=head`.
+    fn in_range(&self, seq: u64) -> Result<(), Error> {
+        let pruned = self.pruned().seq;
+        if seq < pruned {
+            return Err(Error::Pruned { seq: pruned });
+        }
+        if seq > self.head.seq {
+            return Err(Error::OutOfRange {
+                seq,
+                head: self.head.seq,
+            });
+        }
+        Ok(())
     }
 
     /// Reads every record from the first.
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] opening the file. Each item fails with [`Error::Broken`] if the file
+    /// [`Error::Pruned`] when the first records were dropped: start from
+    /// [`latest_snapshot`](Self::latest_snapshot). Each item fails with [`Error::Broken`] if the file
     /// changed after the open verified it.
     pub fn records(&self) -> Result<Records<'_>, Error> {
         self.records_after(0)
@@ -734,63 +1021,68 @@ impl Journal {
     ///
     /// [`Error::OutOfRange`] when `seq` is beyond the head, else as [`records`](Self::records).
     pub fn records_after(&self, seq: u64) -> Result<Records<'_>, Error> {
-        if seq > self.head.seq {
-            return Err(Error::OutOfRange {
-                seq,
-                head: self.head.seq,
-            });
-        }
-        let anchor = self.anchor(seq)?;
-        let source = self.reader_at(anchor.map_or(0, |entry| entry.offset))?;
-        let cursor = Cursor::new(source, seq, anchor)?;
         Ok(Records {
             journal: self,
-            cursor,
+            cursor: self.cursor_after(seq)?,
             done: false,
         })
     }
 
-    fn anchor(&self, seq: u64) -> Result<Option<Entry>, Error> {
-        if seq == 0 {
-            Ok(None)
-        } else {
-            self.entry(seq).map(Some)
+    fn cursor_after(&self, seq: u64) -> Result<Cursor<Box<dyn Read + Send + Sync + '_>>, Error> {
+        let start = self.start_after(seq)?;
+        Cursor::new(self.reader_at(start.offset()), start)
+    }
+
+    /// Where to read from to get the records after `seq`.
+    fn start_after(&self, seq: u64) -> Result<Start, Error> {
+        self.in_range(seq)?;
+        if seq > self.pruned().seq {
+            let entry = self.entry(seq).ok_or(Error::OutOfRange {
+                seq,
+                head: self.head.seq,
+            })?;
+            return Ok(Start::Record(seq, entry));
         }
+        Ok(Start::Chain(
+            self.index.first().map_or(self.end, |entry| entry.offset),
+            self.base.as_ref().map_or(Chain::EMPTY, Base::chain),
+        ))
     }
 
-    pub(crate) fn tag(&self, seq: u64) -> Result<[u8; 8], Error> {
-        Ok(self.entry(seq)?.tag)
+    /// The first bytes of a record's digest; `None` for a record this journal dropped.
+    pub(crate) fn tag(&self, seq: u64) -> Option<[u8; 8]> {
+        self.entry(seq).map(|entry| entry.tag)
     }
 
-    /// Open a separate descriptor under the state lock. Seek, read and hash
-    /// the checkpoint only after releasing that lock.
+    /// The records after `seq`, readable without this journal, up to the head as it is now.
     #[cfg(feature = "raft")]
     pub(crate) fn pin_after(&self, seq: u64) -> Result<Option<Pinned>, Error> {
-        if seq == self.head.seq {
-            return Ok(None);
-        }
-        let anchor = self.anchor(seq)?;
-        let Backing::Dir { dir, .. } = &self.backing else {
+        let start = self.start_after(seq)?;
+        let Backing::Dir { file, .. } = &self.backing else {
             return Err(Error::ReadOnly);
         };
-        let path = dir.join(JOURNAL);
-        let file = File::open(&path).map_err(Error::io(&path))?;
-        Ok(Some(Pinned {
-            file,
-            end: self.end,
-            seq,
-            anchor,
+        Ok((seq < self.head.seq).then(|| Pinned {
+            source: ReadFrom::new(file, start.offset()).take(self.end - start.offset()),
+            start,
         }))
     }
 
-    fn entry(&self, seq: u64) -> Result<Entry, Error> {
-        usize::try_from(seq - 1)
-            .ok()
-            .and_then(|i| self.index.get(i).copied())
-            .ok_or(Error::OutOfRange {
-                seq,
-                head: self.head.seq,
-            })
+    /// The file as it is now, and its length up to and including record `seq`.
+    #[cfg(feature = "raft")]
+    pub(crate) fn image(&self, seq: u64) -> Result<(Arc<File>, u64), Error> {
+        self.in_range(seq)?;
+        match &self.backing {
+            Backing::Dir { file, .. } => {
+                let end = self.entry(seq + 1).map_or(self.end, |next| next.offset);
+                Ok((Arc::clone(file), end))
+            }
+            Backing::Bytes(_) => Err(Error::ReadOnly),
+        }
+    }
+
+    fn entry(&self, seq: u64) -> Option<Entry> {
+        let i = seq.checked_sub(self.pruned().seq)?.checked_sub(1)?;
+        self.index.get(usize::try_from(i).ok()?).copied()
     }
 
     /// The digest of record `seq`, re-read from disk and checked against the open.
@@ -798,8 +1090,11 @@ impl Journal {
         if seq == 0 {
             return Ok(Digest::ZERO);
         }
-        let entry = self.entry(seq)?;
-        let mut lines = LineReader::new(self.reader_at(entry.offset)?);
+        self.in_range(seq)?;
+        let Some(entry) = self.entry(seq) else {
+            return Ok(self.pruned().digest);
+        };
+        let mut lines = LineReader::new(self.reader_at(entry.offset));
         let digest = match lines.next_line()? {
             Line::Complete(line) => Some(Digest::of(line)),
             _ => None,
@@ -825,7 +1120,8 @@ impl Journal {
     /// # Errors
     ///
     /// [`Error::Truncated`] when the journal ends before `head`, [`Error::Forked`] when
-    /// its record at `head.seq` has another digest, [`Error::Io`].
+    /// its record at `head.seq` has another digest, [`Error::Pruned`] when that record was
+    /// dropped, [`Error::Io`].
     pub fn check(&self, head: &Head) -> Result<(), Error> {
         if head.seq > self.head.seq {
             return Err(Error::Truncated {
@@ -863,12 +1159,7 @@ impl Journal {
         let Some(dir) = self.dir().filter(|_| !self.read_only) else {
             return Err(Error::ReadOnly);
         };
-        if seq > self.head.seq {
-            return Err(Error::OutOfRange {
-                seq,
-                head: self.head.seq,
-            });
-        }
+        self.in_range(seq)?;
         let digest = if seq == self.head.seq {
             self.head.digest
         } else {
@@ -881,7 +1172,8 @@ impl Journal {
         })
     }
 
-    /// The newest snapshot that belongs to this chain and is intact, if any.
+    /// The newest snapshot that belongs to this chain and is intact, if any: a later
+    /// [`snapshot`](Self::snapshot), or the state given to [`prune`](Self::prune).
     ///
     /// A snapshot is skipped when its state does not match its digest, or when its head is
     /// not a record of this journal (a copy from another journal, or a cut journal).
@@ -890,15 +1182,20 @@ impl Journal {
     ///
     /// [`Error::Io`], or [`Error::Broken`] if the journal changed after the open.
     pub fn latest_snapshot(&self) -> Result<Option<Snapshot>, Error> {
-        let Some(dir) = self.dir() else {
-            return Ok(None);
+        let files = match self.dir() {
+            Some(dir) => snapshot_files(&dir.join(SNAPSHOTS))?,
+            None => Vec::new(),
         };
-        let dir = dir.join(SNAPSHOTS);
-        for (seq, path) in snapshot_files(&dir)? {
-            if seq > self.head.seq {
+        for (seq, path) in files {
+            if self.in_range(seq).is_err() {
                 continue;
             }
-            let data = fs::read(&path).map_err(Error::io(&path))?;
+            let data = match fs::read(&path) {
+                Ok(data) => data,
+                // The writer replaced it since the listing.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(Error::io(&path)(e)),
+            };
             let Some((head, state)) = snapshot::parse(&data, &self.trust) else {
                 continue;
             };
@@ -906,18 +1203,20 @@ impl Journal {
                 return Ok(Some(Snapshot::new(head, state.to_vec())));
             }
         }
-        Ok(None)
+        Ok(self
+            .base
+            .as_ref()
+            .map(|base| Snapshot::new(base.head, base.state.clone())))
     }
 }
 
 /// Writes `buf` at `end`; `fail` (tests) writes half and fails.
-fn write_at(file: &mut File, end: u64, buf: &[u8], fail: bool) -> io::Result<()> {
-    file.seek(SeekFrom::Start(end))?;
+fn write_at(file: &File, end: u64, buf: &[u8], fail: bool) -> io::Result<()> {
     if fail {
-        file.write_all(&buf[..buf.len() / 2])?;
+        fsutil::write_all_at(file, &buf[..buf.len() / 2], end)?;
         return Err(io::Error::other("injected failure"));
     }
-    file.write_all(buf)
+    fsutil::write_all_at(file, buf, end)
 }
 
 pub(crate) fn lock(dir: &Path) -> Result<Arc<File>, Error> {
@@ -999,20 +1298,34 @@ fn snapshot_files(dir: &Path) -> Result<Vec<(u64, PathBuf)>, Error> {
     Ok(files)
 }
 
+/// Where a read begins.
+#[derive(Clone, Copy)]
+pub(crate) enum Start {
+    /// At a record the index holds, which is read first to check the place.
+    Record(u64, Entry),
+    /// At an offset where the chain continues.
+    Chain(u64, Chain),
+}
+
+impl Start {
+    fn offset(&self) -> u64 {
+        match self {
+            Start::Record(_, entry) => entry.offset,
+            Start::Chain(offset, _) => *offset,
+        }
+    }
+}
+
 #[cfg(feature = "raft")]
 pub(crate) struct Pinned {
-    file: File,
-    end: u64,
-    seq: u64,
-    anchor: Option<Entry>,
+    source: io::Take<ReadFrom>,
+    start: Start,
 }
 
 #[cfg(feature = "raft")]
 impl Pinned {
-    pub(crate) fn open(mut self) -> Result<Cursor<io::Take<File>>, Error> {
-        let start = self.anchor.map_or(0, |entry| entry.offset);
-        self.file.seek(SeekFrom::Start(start))?;
-        Cursor::new(self.file.take(self.end - start), self.seq, self.anchor)
+    pub(crate) fn open(self) -> Result<Cursor<io::Take<ReadFrom>>, Error> {
+        Cursor::new(self.source, self.start)
     }
 }
 
@@ -1023,13 +1336,11 @@ pub(crate) struct Cursor<R> {
 }
 
 impl<R: Read> Cursor<R> {
-    fn new(source: R, seq: u64, anchor: Option<Entry>) -> Result<Self, Error> {
+    pub(crate) fn new(source: R, start: Start) -> Result<Self, Error> {
         let mut lines = LineReader::new(source);
-        let Some(entry) = anchor else {
-            return Ok(Self {
-                lines,
-                chain: Chain::EMPTY,
-            });
+        let (seq, entry) = match start {
+            Start::Chain(_, chain) => return Ok(Self { lines, chain }),
+            Start::Record(seq, entry) => (seq, entry),
         };
         let changed = || Error::Broken {
             seq,
@@ -1054,11 +1365,18 @@ impl<R: Read> Cursor<R> {
         self.chain.head.seq
     }
 
+    pub(crate) fn chain(&self) -> Chain {
+        self.chain
+    }
+
+    /// The next record. `tag` gives what the open saw of it, if that is still known; the
+    /// link to the next record and `end` check it in any case.
     pub(crate) fn read(
         &mut self,
         end: Head,
-        tag: impl FnOnce(u64) -> Result<[u8; 8], Error>,
-    ) -> Result<Record, Error> {
+        tag: impl FnOnce(u64) -> Option<[u8; 8]>,
+        line_read: impl FnOnce(&[u8]),
+    ) -> Result<(Parsed, Digest), Error> {
         let seq = self.seq() + 1;
         let changed = Error::Broken {
             seq,
@@ -1071,12 +1389,13 @@ impl<R: Read> Cursor<R> {
         let expected = if seq == end.seq {
             digest == end.digest
         } else {
-            tag(seq)? == digest.tag()
+            tag(seq).is_none_or(|tag| tag == digest.tag())
         };
         if !expected {
             return Err(changed);
         }
-        Ok(parsed.into_record(digest))
+        line_read(line);
+        Ok((parsed, digest))
     }
 }
 
@@ -1086,7 +1405,7 @@ impl<R: Read> Cursor<R> {
 /// verified, so a file changed after the open fails instead of yielding forged records.
 pub struct Records<'a> {
     journal: &'a Journal,
-    cursor: Cursor<Box<dyn Read + 'a>>,
+    cursor: Cursor<Box<dyn Read + Send + Sync + 'a>>,
     done: bool,
 }
 
@@ -1107,7 +1426,8 @@ impl Iterator for Records<'_> {
         }
         let result = self
             .cursor
-            .read(self.journal.head, |seq| self.journal.tag(seq));
+            .read(self.journal.head, |seq| self.journal.tag(seq), |_| {})
+            .map(|(parsed, digest)| parsed.into_record(digest));
         self.done = result.is_err();
         Some(result)
     }
@@ -1138,19 +1458,39 @@ struct Scanned {
     tree: crate::transparency::Tree,
 }
 
-fn scan_indexed(reader: impl Read, trust: &Trust) -> Result<(Replay, u64, u64, Scanned), Error> {
+fn scan_indexed(
+    reader: impl Read,
+    trust: &Trust,
+    until: Option<Head>,
+) -> Result<(Replay, u64, u64, Scanned), Error> {
     let mut index = Scanned::default();
-    let (replay, end, dropped_bytes) =
-        verify::scan(reader, trust.clone(), |offset, _, digest, line| {
+    let (replay, end, dropped_bytes) = verify::scan(
+        reader,
+        trust.clone(),
+        until.map(|h| h.seq),
+        |found| match found {
             #[cfg(feature = "transparency")]
-            index.tree.push(crate::transparency::record_leaf(line));
+            Found::Base(base) => {
+                index.tree = crate::transparency::Tree::from_frontier(base.head.seq, &base.tree);
+            }
             #[cfg(not(feature = "transparency"))]
-            let _ = line;
-            index.entries.push(Entry {
+            Found::Base(_) => {}
+            Found::Record {
                 offset,
-                tag: digest.tag(),
-            });
-        })?;
+                digest,
+                #[cfg(feature = "transparency")]
+                line,
+                ..
+            } => {
+                #[cfg(feature = "transparency")]
+                index.tree.push(crate::fields::record_leaf(line));
+                index.entries.push(Entry {
+                    offset,
+                    tag: digest.tag(),
+                });
+            }
+        },
+    )?;
     Ok((replay, end, dropped_bytes, index))
 }
 
@@ -1162,7 +1502,8 @@ fn cut_at_seal(
     index: &mut Vec<Entry>,
 ) {
     let seal = replay.cut();
-    let keep = usize::try_from(seal.head.seq).unwrap_or(usize::MAX);
+    let keep = usize::try_from(seal.head.seq.saturating_sub(replay.start().seq));
+    let keep = keep.unwrap_or(usize::MAX);
     if let Some(entry) = index.get(keep) {
         *dropped_bytes += *end - entry.offset;
         *end = entry.offset;

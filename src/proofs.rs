@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     process::ExitCode,
+    time::Duration,
 };
 
 use factlog::{
@@ -36,7 +37,7 @@ cosign   as witness NAME, check the REQUEST against the last one and print a sig
          line to append to the note. --init creates STATE_DIR, once per log.
 TRUST    a file of the log's vkeys, one per line; every one must have signed
 POLICY   --quorum N WITNESS_FILE [--max-age SECONDS]: N witnesses of the file cosigned,
-         within the last SECONDS (verify-consistency: the new note)
+         within the last SECONDS and not in the future (verify-consistency: the new note)
 verify-proof names the fields of a record that differs from the logged one.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -75,12 +76,7 @@ pub(super) fn run(cmd: &str, args: &[OsString], out: &mut impl Write) -> io::Res
                 .is_some_and(factlog::Error::is_integrity)
                 || matches!(
                     e.downcast_ref::<Error>(),
-                    Some(
-                        Error::Invalid(_)
-                            | Error::Altered { .. }
-                            | Error::Conflict { .. }
-                            | Error::Fork { .. }
-                    )
+                    Some(Error::Invalid(_) | Error::Altered { .. } | Error::Fork { .. })
                 )
                 || e.downcast_ref::<serde_json::Error>()
                     .is_some_and(|err| !err.is_io())
@@ -109,14 +105,19 @@ fn text(path: &str, max: usize) -> Result<String> {
 
 /// The vkeys of a file, one per line; blank lines and `#` comments are skipped.
 fn vkeys(path: &str) -> Result<Vec<Vkey>> {
-    let keys = text(path, MAX_TRUST_BYTES)?
+    let keys = text(path, MAX_TRUST_BYTES)
+        .map_err(|e| match e.downcast_ref() {
+            // The caller's own file, not evidence that was judged.
+            Some(Error::Invalid(reason)) => Error::Argument(reason).into(),
+            _ => e,
+        })?
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::parse)
         .collect::<std::result::Result<Vec<Vkey>, _>>()?;
     if keys.is_empty() {
-        return Err(Error::Invalid("no vkeys in the key file").into());
+        return Err(Error::Argument("no vkeys in the key file").into());
     }
     Ok(keys)
 }
@@ -131,11 +132,7 @@ fn authenticate(note: &str, trust: &[Vkey], policy: &[&str]) -> Result<Checkpoin
     };
     let checkpoint = Checkpoint::verify_witnessed(note, trust, &vkeys(file)?, n.parse()?)?;
     if let Some(max_age) = max_age {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-        let at = checkpoint.witnessed_at().unwrap_or(0);
-        if now.as_secs().saturating_sub(at) > max_age {
-            return Err(Error::Invalid("the witness quorum is older than --max-age").into());
-        }
+        checkpoint.check_age(Duration::from_secs(max_age))?;
     }
     Ok(checkpoint)
 }
@@ -157,7 +154,15 @@ fn execute(cmd: &str, args: &[&str], out: &mut impl Write) -> Result<()> {
             } else {
                 Witness::create(state, name, key, &log)?
             };
-            out.write_all(witness.cosign(&request)?.as_bytes())?;
+            let line = witness.cosign(&request).inspect_err(|_| {
+                if !init.is_empty() {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "factlog: STATE_DIR was created and is ready: try again without --init"
+                    );
+                }
+            })?;
+            out.write_all(line.as_bytes())?;
             return Ok(());
         }
         ("checkpoint", [dir, origin, expected, state, init @ ..])

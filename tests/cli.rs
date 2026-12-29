@@ -40,6 +40,23 @@ fn verify_an_intact_journal() {
 }
 
 #[test]
+fn verify_says_where_a_journal_was_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = filled(dir.path(), 3);
+    let cut = journal.head();
+    journal.append(factlog::Fact::new("k", Vec::new())).unwrap();
+    let head = journal.prune(3, b"three").unwrap();
+    let out = factlog(&["verify", dir.path().to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "ok: 5 records, head {head}\nnote: pruned: the writer dropped the records up to {cut}\n"
+        )
+    );
+}
+
+#[test]
 fn head_prints_only_the_head() {
     let dir = tempfile::tempdir().unwrap();
     let head = filled(dir.path(), 2).head();
@@ -309,6 +326,9 @@ fn machine_verdicts_are_stable_and_omit_input() {
         ("torn", vec!["--strict"], 1, "incomplete"),
         ("intact", vec!["--head", &fork], 1, "forked"),
         ("intact", vec!["--head", &cut], 1, "truncated"),
+        ("pruned", vec!["--key", key], 0, "ok"),
+        ("pruned-unconfirmed", vec![], 1, "unconfirmed"),
+        ("pruned", vec!["--head", &fork], 2, "pruned"),
         ("absent\u{1b}", vec![], 2, "io"),
     ] {
         let path = format!("vectors/{name}.jsonl");
@@ -326,6 +346,8 @@ fn machine_verdicts_are_stable_and_omit_input() {
         if reason == "unsigned" {
             assert_eq!(v["unsigned_records"], 6);
         }
+        let cut = name == "pruned" && code == 0;
+        assert_eq!(!v["pruned_head"].is_null(), cut, "{name} {reason}");
         if name == "signed" && code == 0 {
             assert_eq!(v["trusted_signature"], true);
         }

@@ -193,7 +193,7 @@ impl FromStr for Vkey {
 
     /// Parses a vkey, checking its key ID, type and key size.
     fn from_str(s: &str) -> Result<Self> {
-        let invalid = || Error::Invalid("invalid vkey");
+        let invalid = || Error::Argument("invalid vkey");
         // Bounded before decoding: the longest vkey is an ML-DSA-44 one.
         if s.len() > 255 + 10 + 4 * (ML_DSA_KEY_BYTES + 1).div_ceil(3) {
             return Err(invalid());
@@ -217,11 +217,11 @@ impl FromStr for Vkey {
                 key.try_into().map_err(|_| invalid())?,
             )),
             (ML_DSA_44, ML_DSA_KEY_BYTES) => ml_dsa_key(key.try_into().map_err(|_| invalid())?),
-            _ => return Err(Error::Invalid("unsupported vkey type or key size")),
+            _ => return Err(Error::Argument("unsupported vkey type or key size")),
         };
         let vkey = Self::new(name, kind, key)?;
         if vkey.id != id {
-            return Err(Error::Invalid("vkey ID does not match its key"));
+            return Err(Error::Argument("vkey ID does not match its key"));
         }
         Ok(vkey)
     }
@@ -364,7 +364,7 @@ pub(super) fn check_name(name: &str) -> Result<()> {
             .chars()
             .any(|c| c < ' ' || c == '+' || c.is_whitespace())
     {
-        return Err(Error::Invalid("invalid checkpoint key name"));
+        return Err(Error::Argument("invalid checkpoint key name"));
     }
     Ok(())
 }

@@ -31,21 +31,11 @@ use crate::{
 pub struct Fact {
     kind: String,
     body: Vec<u8>,
-    json: bool,
+    pub(crate) json: bool,
     owes: Vec<String>,
     /// The delivery an outcome fact settles; only factlog builds these.
     pub(crate) settles: Option<(u64, String)>,
 }
-
-/// A fact's kind, body, JSON flag, obligations and settlement, as a replicated log carries them.
-#[cfg_attr(not(feature = "raft"), allow(dead_code))]
-pub(crate) type Parts<'a> = (
-    &'a str,
-    &'a [u8],
-    bool,
-    &'a [String],
-    Option<&'a (u64, String)>,
-);
 
 /// The prefix of kinds only factlog writes.
 pub(crate) const RESERVED: &str = "factlog.";
@@ -95,18 +85,6 @@ impl Fact {
         })
     }
 
-    /// The parts a replicated log carries.
-    #[cfg_attr(not(feature = "raft"), allow(dead_code))]
-    pub(crate) fn parts(&self) -> Parts<'_> {
-        (
-            &self.kind,
-            &self.body,
-            self.json,
-            &self.owes,
-            self.settles.as_ref(),
-        )
-    }
-
     /// A fact rebuilt from the parts a replicated log carried; checked at apply.
     #[cfg_attr(not(feature = "raft"), allow(dead_code))]
     pub(crate) fn from_parts(
@@ -114,7 +92,6 @@ impl Fact {
         body: Vec<u8>,
         json: bool,
         owes: Vec<String>,
-        settles: Option<(u64, String)>,
     ) -> Result<Fact, Error> {
         if json {
             check_json(&body)?;
@@ -124,14 +101,19 @@ impl Fact {
             body,
             json,
             owes,
-            settles,
+            settles: None,
         })
     }
 
     /// A signature record; only the journal writes these, after checking its facts.
     pub(crate) fn signature(body: String) -> Fact {
+        Fact::reserved(crate::keys::SIGNED, body)
+    }
+
+    /// A record of factlog's own, never checked as a caller's fact.
+    pub(crate) fn reserved(kind: &str, body: String) -> Fact {
         Fact {
-            kind: crate::keys::SIGNED.to_owned(),
+            kind: kind.to_owned(),
             body: body.into_bytes(),
             json: true,
             owes: Vec::new(),

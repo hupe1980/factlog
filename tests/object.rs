@@ -333,27 +333,73 @@ async fn an_applied_but_unacknowledged_write_succeeds() {
 }
 
 #[tokio::test]
-async fn a_lost_write_poisons_the_handle_until_reopened() {
+async fn a_lost_write_is_ruled_out_or_stays_in_doubt() {
     let (control, store) = faulty(Faults::default());
     let mut journal = created(&store).await;
-    control.set(Faults {
+    let lost = Faults {
         put_lost: 1000,
         ..Faults::default()
-    });
-    assert!(matches!(
-        journal.append(Fact::new("k", b"x".to_vec())).await,
-        Err(Error::Store(_))
-    ));
+    };
+    // Nothing answers: the write is in doubt until the store does.
+    control.set(lost.clone());
+    for _ in 0..2 {
+        assert!(matches!(
+            journal.append(Fact::new("k", b"x".to_vec())).await,
+            Err(Error::InDoubt(_))
+        ));
+        assert!(matches!(journal.refresh().await, Err(Error::InDoubt(_))));
+    }
     control.set(Faults::default());
-    assert!(matches!(
-        journal.append(Fact::new("k", b"y".to_vec())).await,
-        Err(Error::Poisoned)
-    ));
+    assert_eq!(journal.refresh().await.unwrap(), Head::EMPTY);
 
-    let mut journal = ObjectJournal::open(store.clone(), PREFIX).await.unwrap();
+    // The slot of the lost write is taken, so it can never land; the handle goes on.
+    let late = Path::from(segment(2).to_string());
+    let create = object_store::PutOptions {
+        mode: object_store::PutMode::Create,
+        ..Default::default()
+    };
+    assert!(store.put_opts(&late, "late".into(), create).await.is_err());
     journal.append(Fact::new("k", b"z".to_vec())).await.unwrap();
     let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
     assert_eq!(bodies(&reader).await, [b"z".to_vec()]);
+}
+
+#[tokio::test]
+async fn a_failed_write_that_did_not_land_can_be_repeated() {
+    let (control, store) = faulty(Faults::default());
+    let mut journal = created(&store).await;
+    for (fault, landed) in [("late", false), ("repeated", true), ("unread", true)] {
+        let before = journal.head();
+        control.set(Faults {
+            put_late: if fault == "late" { 300 } else { 0 },
+            put_repeated: if fault == "repeated" { 1000 } else { 0 },
+            put_unacknowledged: if fault == "unread" { 1000 } else { 0 },
+            read_fails: if fault == "unread" { 1000 } else { 0 },
+            ..Faults::default()
+        });
+        let mut result = journal.append(Fact::new("k", b"x".to_vec())).await;
+        while fault == "late" && result.is_ok() {
+            result = journal.append(Fact::new("k", b"x".to_vec())).await;
+        }
+        let expected = journal.head();
+        match fault {
+            "late" => assert!(matches!(result, Err(Error::Store(_) | Error::InDoubt(_)))),
+            "repeated" => assert_eq!(result.unwrap(), expected),
+            _ => assert!(matches!(result, Err(Error::InDoubt(_)))),
+        }
+        control.set(Faults::default());
+        control.deliver(true).await;
+        let head = journal.refresh().await.unwrap();
+        assert_eq!(
+            head.seq > before.seq,
+            landed || expected != before,
+            "{fault}"
+        );
+        let reader = ObjectJournal::open_read_only(store.clone(), PREFIX)
+            .await
+            .unwrap();
+        assert_eq!(reader.head(), head, "{fault}");
+    }
 }
 
 #[tokio::test]
@@ -723,25 +769,20 @@ async fn a_takeover_between_signing_instances() {
     ));
 }
 
-async fn merging(store: &Arc<dyn ObjectStore>, every: u64) -> ObjectJournal {
-    ObjectJournal::options()
-        .create(true)
-        .merge_every(every)
-        .open(store.clone(), PREFIX)
-        .await
-        .unwrap()
-}
-
 #[tokio::test]
 async fn a_merged_journal_opens_from_a_few_objects() {
     let (control, store) = faulty(Faults::default());
-    let mut journal = merging(&store, 1_000).await;
-    for i in 0..2_500u32 {
+    let mut journal = created(&store).await;
+    for i in 1..=2_500u32 {
         journal
             .append(Fact::new("k", i.to_be_bytes().to_vec()))
             .await
             .unwrap();
+        if i % 100 == 0 {
+            journal.merge().await.unwrap();
+        }
     }
+    assert!(chunks(&store).await.len() <= 6, "replaced chunks are gone");
     let head = journal.head();
     drop(journal);
 
@@ -751,7 +792,7 @@ async fn a_merged_journal_opens_from_a_few_objects() {
         .unwrap();
     let read = control.take_gets();
     assert_eq!(reader.head(), head);
-    assert!(read <= 503, "opening read {read} objects");
+    assert!(read <= 6, "opening read {read} objects");
     assert_eq!(bodies(&reader).await.len(), 2_500);
 
     // Every segment is still there, and the segments alone are still the journal.
@@ -782,9 +823,9 @@ async fn chunks(store: &Arc<dyn ObjectStore>) -> Vec<Path> {
 }
 
 #[tokio::test]
-async fn merging_can_be_turned_off_and_run_by_hand() {
+async fn a_merge_runs_when_asked() {
     let store = memory();
-    let mut journal = merging(&store, 0).await;
+    let mut journal = created(&store).await;
     for i in 0..5u8 {
         journal.append(Fact::new("k", vec![i])).await.unwrap();
     }
@@ -804,7 +845,7 @@ async fn merging_can_be_turned_off_and_run_by_hand() {
 #[tokio::test]
 async fn a_chunk_that_lies_breaks_the_journal() {
     let store = memory();
-    let mut journal = merging(&store, 0).await;
+    let mut journal = created(&store).await;
     for i in 0..3u8 {
         journal.append(Fact::new("k", vec![i])).await.unwrap();
     }
@@ -826,7 +867,7 @@ async fn a_chunk_that_lies_breaks_the_journal() {
 
     // A consistent chunk of another history: the next real segment does not link to it.
     let other = memory();
-    let mut forged = merging(&other, 0).await;
+    let mut forged = created(&other).await;
     for i in 0..3u8 {
         forged.append(Fact::new("k", vec![i + 100])).await.unwrap();
     }
@@ -847,26 +888,21 @@ async fn a_chunk_that_lies_breaks_the_journal() {
 }
 
 #[tokio::test]
-async fn an_oversized_chunk_is_refused_unread() {
+async fn an_oversized_chunk_is_ignored() {
     let store = memory();
-    let mut journal = merging(&store, 0).await;
+    let mut journal = created(&store).await;
     journal.append(Fact::new("k", Vec::new())).await.unwrap();
     drop(journal);
     let path = Path::from(format!("{PREFIX}/chunks/{:020}-{:020}.jsonl", 1, 2));
     put(&store, &path, vec![b'\n'; factlog::MAX_CHUNK_BYTES + 1]).await;
-    assert!(matches!(
-        ObjectJournal::open_read_only(store, PREFIX).await,
-        Err(Error::Broken {
-            reason: Reason::SegmentTooLarge { number: 1 },
-            ..
-        })
-    ));
+    let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
+    assert_eq!(reader.len(), 1, "read from the segments");
 }
 
 #[tokio::test]
 async fn merging_writers_agree_or_refuse() {
     let store = memory();
-    let mut a = merging(&store, 0).await;
+    let mut a = created(&store).await;
     for i in 0..3u8 {
         a.append(Fact::new("k", vec![i])).await.unwrap();
     }
@@ -876,31 +912,14 @@ async fn merging_writers_agree_or_refuse() {
     assert!(matches!(a.merge().await, Err(Error::Broken { .. })));
     store.delete(&range).await.unwrap();
 
-    // A deposed writer and its successor both merge: readers take the longest chunk.
-    let mut b = merging(&store, 0).await;
+    // A former writer that does not know it yet and its successor both merge.
+    let mut b = ObjectJournal::open(store.clone(), PREFIX).await.unwrap();
     a.merge().await.unwrap();
     b.merge().await.unwrap();
     b.append(Fact::new("k", vec![3])).await.unwrap();
     let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
     assert_eq!(reader.head(), b.head());
     assert_eq!(bodies(&reader).await.len(), 4);
-}
-
-#[tokio::test]
-async fn a_failing_merge_never_fails_an_append() {
-    let (control, store) = faulty(Faults::default());
-    let mut journal = merging(&store, 2).await;
-    control.set(Faults {
-        fail_puts_to: Some("/chunks/"),
-        ..Faults::default()
-    });
-    for i in 0..6u8 {
-        journal.append(Fact::new("k", vec![i])).await.unwrap();
-    }
-    control.set(Faults::default());
-    assert_eq!(chunks(&store).await, Vec::<Path>::new());
-    let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
-    assert_eq!(reader.head(), journal.head());
 }
 
 #[tokio::test]
@@ -974,7 +993,7 @@ async fn stalled_first_piece_retains_request_and_byte_reservations() {
     control.set(Faults::default());
     let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
     assert_eq!(reader.head(), writer.head());
-    assert_eq!(control.take_gets(), writer.segments());
+    assert_eq!(control.take_gets(), writer.segments() - 1, "not the claim");
 }
 
 #[tokio::test]
@@ -989,13 +1008,10 @@ async fn inconsistent_readback_never_confirms_or_reuses_a_pending_slot() {
         });
         assert!(matches!(
             writer.append(Fact::new("one", vec![1])).await,
-            Err(Error::Store(_))
+            Err(Error::InDoubt(_))
         ));
         control.set(Faults::default());
-        assert!(matches!(
-            writer.append(Fact::new("two", vec![2])).await,
-            Err(Error::Poisoned)
-        ));
+        assert_eq!(writer.refresh().await.unwrap().seq, 1);
         let reopened = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
         assert_eq!(bodies(&reopened).await, vec![vec![1]]);
     }
@@ -1043,39 +1059,40 @@ async fn object_reopen_preserves_raw_json_spelling() {
 #[ignore = "timing trial with simulated remote latency"]
 async fn maintenance_latency() {
     use std::time::Instant;
-    for every in [20, 0] {
-        let (control, store) = faulty(Faults {
-            latency: Duration::from_millis(2),
-            ..Faults::default()
-        });
-        let mut journal = merging(&store, every).await;
-        let mut writes = Vec::new();
-        let mut maintenance = Duration::ZERO;
-        for i in 1..=200 {
+    let (control, store) = faulty(Faults {
+        latency: Duration::from_millis(2),
+        ..Faults::default()
+    });
+    let mut journal = created(&store).await;
+    let (mut writes, mut merges) = (Vec::new(), Vec::new());
+    for i in 1..=2_000 {
+        let start = Instant::now();
+        let fact = Fact::new("one", vec![42; 256]);
+        journal.append(fact).await.unwrap();
+        writes.push(start.elapsed());
+        if i % 100 == 0 {
             let start = Instant::now();
-            journal
-                .append(Fact::new("one", vec![42; 256]))
-                .await
-                .unwrap();
-            writes.push(start.elapsed());
-            if every == 0 && (i + 1) % 20 == 0 {
-                let start = Instant::now();
-                journal.merge().await.unwrap().unwrap();
-                maintenance += start.elapsed();
-            }
+            journal.merge().await.unwrap().unwrap();
+            merges.push(start.elapsed());
         }
-        writes.sort();
-        eprintln!(
-            "merge_every={every}, 200 writes, p50 {:?}, p99 {:?}, max {:?}, explicit merge time {maintenance:?}, {} GETs",
-            writes[99],
-            writes[197],
-            writes[199],
-            control.take_gets()
-        );
-        assert_eq!(chunks(&store).await.len(), 10);
-        let reopened = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
-        assert_eq!(reopened.head(), journal.head());
     }
+    writes.sort();
+    merges.sort();
+    control.take_gets();
+    let start = Instant::now();
+    let reopened = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
+    let opened = start.elapsed();
+    let gets = control.take_gets();
+    let start = Instant::now();
+    reopened.record(1_000).await.unwrap();
+    eprintln!(
+        "2000 writes p50 {:?}, p99 {:?}; 20 merges p50 {:?}, max {:?}; open {opened:?} with {gets} GETs; one record {:?}",
+        writes[999],
+        writes[1979],
+        merges[9],
+        merges[19],
+        start.elapsed()
+    );
 }
 
 #[tokio::test]
@@ -1126,10 +1143,7 @@ async fn last_slot_remains_auditable_after_merge() {
         writer.append(Fact::new("extra", vec![])).await,
         Err(Error::Exhausted)
     ));
-    assert_eq!(
-        writer.merge().await.unwrap(),
-        Some((u64::MAX - 1, u64::MAX))
-    );
+    assert_eq!(writer.merge().await.unwrap(), Some((1, u64::MAX)));
     let reader = ObjectJournal::open_read_only(store.clone(), PREFIX)
         .await
         .unwrap();
@@ -1220,4 +1234,475 @@ async fn cancelled_merge_is_bounded_and_retries_only_identical_bytes() {
             .head(),
         writer.head()
     );
+}
+
+/// Every object under a directory of the journal, by name.
+async fn names(store: &Arc<dyn ObjectStore>, dir: &str) -> Vec<Path> {
+    let dir = Path::from(format!("{PREFIX}/{dir}"));
+    let list = store.list(Some(&dir)).map_ok(|m| m.location);
+    let mut paths: Vec<Path> = list.try_collect().await.unwrap();
+    paths.sort();
+    paths
+}
+
+/// What `cat bases/*.jsonl segments/*.jsonl` prints.
+async fn concatenated(store: &Arc<dyn ObjectStore>) -> Vec<u8> {
+    let mut all = Vec::new();
+    for dir in ["bases", "segments"] {
+        for path in names(store, dir).await {
+            if path.extension() == Some("jsonl") {
+                all.extend(get(store, &path).await);
+            }
+        }
+    }
+    all
+}
+
+fn numbered(range: std::ops::Range<u8>) -> impl Iterator<Item = Fact> {
+    range.map(|i| Fact::new("k", vec![i]))
+}
+
+#[tokio::test]
+async fn a_pruned_journal_goes_on_where_it_was_cut() {
+    for merged in [false, true] {
+        let store = memory();
+        let mut journal = created(&store).await;
+        for i in 0..5u8 {
+            let batch = numbered(i * 10..i * 10 + 10);
+            journal.append_all(batch).await.unwrap();
+            if i == 1 {
+                journal.snapshot(b"an old state").await.unwrap();
+            }
+        }
+        if merged {
+            journal.merge().await.unwrap();
+        }
+        let published = journal.head();
+        let size = journal.size_bytes();
+        let cut = journal.records_after(24).unwrap().next().await;
+        let cut = cut.unwrap().unwrap();
+        let cut = Head {
+            seq: cut.seq(),
+            digest: cut.digest(),
+        };
+
+        let head = journal.prune(25, b"25 facts").await.unwrap();
+        assert_eq!(
+            (head.seq, journal.len()),
+            (51, 51),
+            "one record confirms it"
+        );
+        assert_eq!(journal.pruned(), cut);
+        assert!(journal.size_bytes() < size);
+        assert_eq!(journal.prune(25, b"other").await.unwrap(), head);
+        assert!(matches!(
+            journal.prune(24, b"").await,
+            Err(Error::Pruned { seq: 25 })
+        ));
+        assert!(matches!(
+            journal.prune(99, b"").await,
+            Err(Error::OutOfRange { seq: 99, head: 51 })
+        ));
+        journal.append_all(numbered(50..53)).await.unwrap();
+        journal.merge().await.unwrap();
+
+        let reader = ObjectJournal::open_read_only(store.clone(), PREFIX)
+            .await
+            .unwrap();
+        for journal in [&journal, &reader] {
+            assert_eq!((journal.pruned(), journal.len()), (cut, 54));
+            let snapshot = journal.latest_snapshot().await.unwrap().unwrap();
+            assert_eq!((snapshot.head(), snapshot.state()), (cut, &b"25 facts"[..]));
+            let mut records = journal.records_after(snapshot.seq()).unwrap();
+            let mut seen = Vec::new();
+            while let Some(record) = records.next().await {
+                let record = record.unwrap();
+                if !record.is_reserved() {
+                    seen.extend(record.into_body());
+                }
+            }
+            assert_eq!(seen, (25..53).collect::<Vec<u8>>());
+            assert_eq!(journal.record(26).await.unwrap().body(), [25]);
+            for seq in [1, 25] {
+                assert!(matches!(
+                    journal.record(seq).await,
+                    Err(Error::Pruned { seq: 25 })
+                ));
+            }
+            assert!(matches!(journal.records(), Err(Error::Pruned { seq: 25 })));
+            journal.check(&published).await.unwrap();
+            journal.check(&cut).await.unwrap();
+        }
+
+        // The store holds the dropped records nowhere, and what is left is a journal.
+        let all = concatenated(&store).await;
+        let verified = factlog::verify(&all[..]).unwrap();
+        assert_eq!((verified.pruned, verified.head), (cut, reader.head()));
+        assert_eq!(
+            names(&store, "segments").await.len() as u64,
+            reader.segments()
+        );
+        assert_eq!(names(&store, "snapshots").await, [] as [Path; 0]);
+        // Segments up to 4, or the whole chunk up to 6, went into the base.
+        for path in names(&store, "chunks").await {
+            assert!(path.filename().unwrap() > "00000000000000000004-");
+        }
+
+        // Prune again, everything there is, and take over.
+        let last = journal.head();
+        journal.prune(last.seq, b"all").await.unwrap();
+        let mut next = ObjectJournal::open(store.clone(), PREFIX).await.unwrap();
+        assert_eq!((next.pruned(), next.len()), (last, 55));
+        assert_eq!(names(&store, "bases").await.len(), 2, "one base, one mark");
+        next.append(Fact::new("k", vec![9])).await.unwrap();
+        assert!(factlog::verify(&concatenated(&store).await[..]).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn an_owed_delivery_is_never_pruned() {
+    let store = memory();
+    let mut journal = created(&store).await;
+    journal.append_all(numbered(0..3)).await.unwrap();
+    let fact = Fact::new("k", vec![3]).owe("mailer");
+    journal.append(fact).await.unwrap();
+    assert!(matches!(
+        journal.prune(4, b"").await,
+        Err(Error::Owing { seq: 4 })
+    ));
+    journal.prune(3, b"").await.unwrap();
+    let owed = journal.owed();
+    journal
+        .settle(&owed[0], factlog::Outcome::Delivered)
+        .await
+        .unwrap();
+    // Record 4 goes, and the outcome in record 6 settles what the base says is owed.
+    journal.prune(4, b"").await.unwrap();
+    let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
+    assert_eq!((reader.pruned().seq, reader.owed().len()), (4, 0));
+}
+
+#[tokio::test]
+async fn a_prune_interrupted_at_any_store_call_loses_nothing() {
+    let key = factlog::SigningKey::from_bytes(&[1; 32]);
+    let open = |store: &Arc<dyn ObjectStore>| {
+        ObjectJournal::options()
+            .create(true)
+            .sign_with(key.clone())
+            .open(store.clone(), PREFIX)
+    };
+    let mut interrupted = 0;
+    for writes in 0.. {
+        let (control, store) = faulty(Faults::default());
+        let mut journal = open(&store).await.unwrap();
+        for i in 0..4u8 {
+            journal
+                .append_all(numbered(i * 3..i * 3 + 3))
+                .await
+                .unwrap();
+        }
+        journal.merge().await.unwrap();
+        journal.append_all(numbered(12..15)).await.unwrap();
+        let before = journal.head();
+        control.set(Faults {
+            writes_left: Some(writes),
+            ..Faults::default()
+        });
+        let result = journal.prune(8, b"state").await;
+        control.set(Faults::default());
+
+        for repeat_on_the_handle in [true, false] {
+            // A reader meets whatever the prune left.
+            let reader = ObjectJournal::options()
+                .read_only(true)
+                .trust(key.public_key())
+                .open(store.clone(), PREFIX)
+                .await
+                .unwrap();
+            reader.check(&before).await.unwrap();
+            let first = reader.pruned().seq;
+            assert!(first == 0 || first == 8, "{first}");
+            let mut records = reader.records_after(first).unwrap();
+            let mut count = 0;
+            while let Some(record) = records.next().await {
+                record.unwrap();
+                count += 1;
+            }
+            assert_eq!(count, reader.len() - first);
+            if repeat_on_the_handle {
+                journal.prune(8, b"state").await.unwrap();
+                journal.append(Fact::new("k", vec![99])).await.unwrap();
+            } else {
+                assert_eq!(first, 8);
+            }
+        }
+        let next = open(&store).await.unwrap();
+        assert_eq!(next.pruned().seq, 8);
+        let state = next.latest_snapshot().await.unwrap().unwrap();
+        assert_eq!(state.state(), b"state");
+        assert_eq!(names(&store, "bases").await.len(), 2);
+        assert_eq!(names(&store, "chunks").await, [] as [Path; 0]);
+        let all = concatenated(&store).await;
+        assert_eq!(factlog::verify(&all[..]).unwrap().pruned.seq, 8);
+        if result.is_ok() {
+            break;
+        }
+        interrupted += 1;
+    }
+    assert!(interrupted >= 6, "{interrupted}");
+}
+
+#[tokio::test]
+async fn the_next_writer_finishes_a_prune() {
+    for writes in 0..12 {
+        let (control, store) = faulty(Faults::default());
+        let mut journal = created(&store).await;
+        for i in 0..4u8 {
+            journal
+                .append_all(numbered(i * 3..i * 3 + 3))
+                .await
+                .unwrap();
+        }
+        control.set(Faults {
+            writes_left: Some(writes),
+            ..Faults::default()
+        });
+        let _ = journal.prune(6, b"state").await;
+        control.set(Faults::default());
+        let next = ObjectJournal::open(store.clone(), PREFIX).await.unwrap();
+        let bases = names(&store, "bases").await.len();
+        if next.pruned().seq == 6 {
+            assert_eq!(bases, 2, "one base, one mark");
+            assert_eq!(get(&store, &segment(2)).await.len(), 0);
+        } else {
+            assert_eq!(
+                (next.pruned().seq, bases),
+                (0, 0),
+                "an unannounced base goes"
+            );
+            assert_eq!(bodies(&next).await.len(), 12);
+        }
+        // The former writer is out, whatever became of its segments.
+        assert!(matches!(
+            journal.append(Fact::new("k", vec![])).await,
+            Err(Error::Deposed { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_reader_follows_appends_merges_and_prunes() {
+    let store = memory();
+    let mut writer = created(&store).await;
+    for i in 0..4u8 {
+        writer.append_all(numbered(i * 3..i * 3 + 3)).await.unwrap();
+    }
+    writer.merge().await.unwrap();
+    let mut reader = ObjectJournal::open_read_only(store.clone(), PREFIX)
+        .await
+        .unwrap();
+    assert_eq!(reader.refresh().await.unwrap(), writer.head());
+    for i in 4..8u8 {
+        writer.append_all(numbered(i * 3..i * 3 + 3)).await.unwrap();
+    }
+    writer.merge().await.unwrap();
+    assert_eq!(chunks(&store).await.len(), 1);
+
+    // The chunk it opened is merged away: its segments still serve.
+    assert_eq!(reader.record(5).await.unwrap().body(), [4]);
+    assert_eq!(bodies(&reader).await.len(), 12);
+    assert_eq!(reader.refresh().await.unwrap(), writer.head());
+    assert_eq!(bodies(&reader).await.len(), 24);
+
+    writer.prune(10, b"ten").await.unwrap();
+    writer.append(Fact::new("k", vec![24])).await.unwrap();
+    assert!(matches!(
+        reader.record(5).await,
+        Err(Error::Pruned { seq: 10 })
+    ));
+    let mut records = reader.records().unwrap();
+    let mut last = records.next().await;
+    while let Some(Ok(_)) = last {
+        last = records.next().await;
+    }
+    assert!(matches!(last, Some(Err(Error::Pruned { seq: 10 }))));
+    drop(records);
+    assert_eq!(reader.refresh().await.unwrap(), writer.head());
+    assert_eq!(reader.pruned().seq, 10);
+    assert_eq!(reader.latest_snapshot().await.unwrap().unwrap().seq(), 10);
+
+    // A broken tail is reported, and the handle stays as it was.
+    let head = reader.head();
+    let next = segment(reader.segments() + 1);
+    put(&store, &next, b"not a record\n".to_vec()).await;
+    for _ in 0..2 {
+        assert!(matches!(reader.refresh().await, Err(Error::Broken { .. })));
+        assert_eq!(reader.head(), head);
+        assert_eq!(reader.record(20).await.unwrap().body(), [19]);
+    }
+}
+
+#[tokio::test]
+async fn a_forged_base_is_refused() {
+    let at_noon = |store: &Arc<dyn ObjectStore>| {
+        ObjectJournal::options()
+            .create(true)
+            .clock(|| std::time::UNIX_EPOCH + Duration::from_secs(1_796_083_200))
+            .open(store.clone(), PREFIX)
+    };
+    let store = memory();
+    let mut journal = at_noon(&store).await.unwrap();
+    journal.append_all(numbered(0..6)).await.unwrap();
+    journal.prune(3, b"state").await.unwrap();
+    let path = names(&store, "bases").await.remove(0);
+    let base = get(&store, &path).await;
+    for at in [0, 20, base.len() / 2, base.len() - 2] {
+        let mut forged = base.clone();
+        forged[at] ^= 1;
+        put(&store, &path, forged).await;
+        let result = ObjectJournal::open_read_only(store.clone(), PREFIX).await;
+        assert!(matches!(result, Err(Error::Broken { .. })), "{at}");
+    }
+    // A base that is what its name says, but that no record confirms.
+    let other = memory();
+    let mut forged = at_noon(&other).await.unwrap();
+    forged.append_all(numbered(0..6)).await.unwrap();
+    forged.prune(3, b"forged").await.unwrap();
+    let forged = names(&other, "bases").await.remove(0);
+    store.delete(&path).await.unwrap();
+    put(&store, &forged, get(&other, &forged).await).await;
+    assert!(matches!(
+        ObjectJournal::open_read_only(store, PREFIX).await,
+        Err(Error::Broken {
+            seq: 4,
+            reason: Reason::Unconfirmed
+        })
+    ));
+}
+
+#[tokio::test]
+async fn a_former_writer_never_reuses_a_pruned_number() {
+    let store = memory();
+    let mut a = created(&store).await;
+    a.append(Fact::new("k", vec![0])).await.unwrap();
+    let mut b = ObjectJournal::open(store.clone(), PREFIX).await.unwrap();
+    b.append_all(numbered(1..5)).await.unwrap();
+    b.prune(5, b"").await.unwrap();
+    assert!(matches!(
+        a.append(Fact::new("k", vec![9])).await,
+        Err(Error::Deposed { segment: 3 })
+    ));
+    // Nor does it write anything else once it knows.
+    assert!(matches!(a.snapshot(b"").await, Err(Error::Deposed { .. })));
+    assert!(matches!(a.merge().await, Err(Error::Deposed { .. })));
+    assert!(matches!(a.prune(1, b"").await, Err(Error::Deposed { .. })));
+    let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
+    assert_eq!(reader.head(), b.head());
+}
+
+#[tokio::test]
+async fn every_condition_of_an_open_holds_after_a_lost_claim() {
+    let k = factlog::SigningKey::from_bytes(&[1; 32]);
+    // Another writer creates the journal just before our claim.
+    let (control, store) = faulty(Faults::default());
+    let inner = store.clone();
+    control.before_next_put(async move {
+        created(&inner).await;
+    });
+    assert!(matches!(
+        ObjectJournal::create(store, PREFIX).await,
+        Err(Error::AlreadyExists(_))
+    ));
+    // Another writer signs it.
+    let (control, store) = faulty(Faults::default());
+    three_batches(&store).await;
+    let inner = store.clone();
+    control.before_next_put(async move {
+        let options = ObjectJournal::options().sign_with(k);
+        options.open(inner, PREFIX).await.unwrap();
+    });
+    assert!(matches!(
+        ObjectJournal::open(store, PREFIX).await,
+        Err(Error::SigningRequired)
+    ));
+}
+
+#[tokio::test]
+async fn a_store_error_is_never_reported_as_contention() {
+    let (_, store) = faulty(Faults {
+        fail_puts_to: Some("segments"),
+        ..Faults::default()
+    });
+    assert!(matches!(
+        ObjectJournal::create(store, PREFIX).await,
+        Err(Error::Store(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_listing_that_misses_a_segment_is_not_a_missing_segment() {
+    let (control, store) = faulty(Faults::default());
+    let head = three_batches(&store).await;
+    control.set(Faults {
+        unlisted: Some("segments/00000000000000000003.jsonl"),
+        ..Faults::default()
+    });
+    let reader = ObjectJournal::open_read_only(store, PREFIX).await.unwrap();
+    assert_eq!(reader.head(), head);
+}
+
+#[tokio::test]
+async fn one_record_costs_its_own_bytes() {
+    let (control, store) = faulty(Faults::default());
+    let mut journal = created(&store).await;
+    for _ in 0..50 {
+        let fact = Fact::new("k", vec![7; 30_000]);
+        journal.append(fact).await.unwrap();
+    }
+    journal.merge().await.unwrap();
+    control.take_bytes();
+    control.take_gets();
+    journal.record(20).await.unwrap();
+    assert_eq!(control.take_gets(), 1);
+    assert!(control.take_bytes() < 50_000);
+    assert_eq!(bodies(&journal).await.len(), 50);
+}
+
+#[tokio::test]
+async fn long_records_are_read_in_ranges() {
+    let store = memory();
+    let mut journal = created(&store).await;
+    // Bodies around the size of one request, and one far above it.
+    let sizes = [1, 3 << 20, 1, 2 << 20, 2 << 20, 7 << 20, 0, 1 << 20, 5];
+    let facts = sizes.map(|size| Fact::new("k", vec![1; size]));
+    journal.append_all(facts).await.unwrap();
+    for from in 0..=sizes.len() {
+        let mut records = journal.records_after(from as u64).unwrap();
+        let mut seen = Vec::new();
+        while let Some(record) = records.next().await {
+            seen.push(record.unwrap().body().len());
+        }
+        assert_eq!(seen, sizes[from..]);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_spool_write_names_what_to_erase() {
+    let (control, store) = faulty(Faults::default());
+    let journal = created(&store).await;
+    control.set(Faults {
+        put_repeated: 1000,
+        ..Faults::default()
+    });
+    let entry = journal.spool().put(b"Ada").await.unwrap();
+    assert!(journal.spool().get(&entry).await.unwrap().is_some());
+    control.set(Faults {
+        put_unacknowledged: 1000,
+        ..Faults::default()
+    });
+    let Err(Error::SpoolInDoubt { entry, .. }) = journal.spool().put(b"Ada").await else {
+        panic!("the outcome is unknown");
+    };
+    control.set(Faults::default());
+    assert!(journal.spool().erase(&entry).await.unwrap());
 }

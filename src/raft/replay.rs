@@ -1,16 +1,16 @@
 //! Finite and live reads from an applied journal.
 
 use super::store::StateMachine;
-use crate::{Error, Head, Record, journal::Cursor};
+use crate::{Error, Head, Record, fsutil::ReadFrom, journal::Cursor};
 use futures_util::Stream;
-use std::{fmt, fs::File, io::Take, iter::FusedIterator};
+use std::{fmt, io::Take, iter::FusedIterator};
 
-/// A finite local read created by [`RaftJournal::replay_after`](super::RaftJournal::replay_after).
+/// A finite local read created by [`RaftJournal::records_after`](super::RaftJournal::records_after).
 /// Drop a paused replay before reopening the node directory. Finishing the
 /// replay or encountering a read error releases its handles immediately.
 pub struct Replay {
     head: Head,
-    active: Option<(StateMachine, Cursor<Take<File>>)>,
+    active: Option<(StateMachine, Cursor<Take<ReadFrom>>)>,
 }
 
 impl Replay {
@@ -45,9 +45,10 @@ impl Iterator for Replay {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (state, cursor) = self.active.as_mut()?;
-        let record = cursor.read(self.head, |seq| {
-            state.with_journal(|journal| journal.tag(seq))?
-        });
+        let tag = |seq| state.with_journal(|journal| journal.tag(seq)).ok()?;
+        let record = cursor
+            .read(self.head, tag, |_| {})
+            .map(|(parsed, digest)| parsed.into_record(digest));
         if record.is_err() || cursor.seq() == self.head.seq {
             self.active = None;
         }
